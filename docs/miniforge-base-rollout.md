@@ -1,13 +1,13 @@
 # Miniforge base rollout: team handoff
 
-Use the [short two-step README](miniforge-base-handoff.md) with revision 47 or newer.
+Use the [short two-step README](miniforge-base-handoff.md) with revision 48 or newer.
 Copy the updated script and README together; no repository checkout is needed on
 the target system. Load the intended site/compiler and Miniforge module first.
 
 ## Required sequence: review/approve, then apply
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.12  # or --python 3.14
+python3 patch_miniforge_trust.py --promote --python 3.12  # select the supported series you want
 python3 patch_miniforge_trust.py --promote --apply
 ```
 
@@ -15,17 +15,16 @@ Review the first command's planned changes and require **Review READY** before
 running the second. No old stage path, separate staging command, or preliminary
 package update is needed. `--approve` is an alias for `--promote`.
 
-Use revision 47 on every system, including installations that ran an earlier
-rollout. Start with a fresh review and choose `--python 3.12` or `--python 3.14`.
-Keep Python 3.15 and newer out of this rollout. On a base already on 3.15, choose
-`--python 3.14` to bring it back to 3.14 and review the dependent build changes.
-A plain `--promote` selects 3.12. The base solve uses
-`python>=3.12.16,<3.13.0a0` or `python>=3.14.10,<3.15.0a0`, respectively, and
-verifies a stable patch release in the chosen series. The private candidate and
-applied base also check the running interpreter. The minimum releases added a
-TLS block for the compromised eMudhra intermediate keys (CVE-2026-115557).
-Apply reads the saved choice. To switch series, create a new review. The Python
-option also works with `--stage NEW_DIR` for a manual private candidate.
+Use revision 48 on every system, including installations that ran an earlier
+rollout. Start with a fresh review. Supported choices are 3.11 through 3.15,
+with 3.12 as the default. To approve Python 3.15, start the review with
+`--promote --python 3.15`, including on a base that already runs 3.15.
+Conda stays within the chosen series and selects a stable release with the
+eMudhra key block (CVE-2026-115557). The corresponding patch minimums are
+3.11.18, 3.12.16, 3.13.18, 3.14.10, and 3.15.2. The private candidate and
+applied base check the running interpreter. Apply reads and displays the saved
+choice. To switch series, create a new review. The Python option also works
+with `--stage NEW_DIR` for a manual private candidate.
 
 Conda resolves Python and its dependent builds together. Review `comparison.csv`
 for version and build changes when moving between Python series. The site must
@@ -235,8 +234,8 @@ directory, along with their source commit record. No repository checkout is kept
   git -C "$cse_fetch_dir/repo" show HEAD:docs/miniforge-base-handoff.md \
     > "$cse_fetch_dir/README.md"
   cse_version="$(python3 "$cse_fetch_dir/patch_miniforge_trust.py" --version)"
-  if ! test "${cse_version##* }" -ge 47; then
-    echo "Expected Miniforge script revision 47 or newer. Fetched $cse_version." >&2
+  if ! test "${cse_version##* }" -ge 48; then
+    echo "Expected Miniforge script revision 48 or newer. Fetched $cse_version." >&2
     exit 1
   fi
   git -C "$cse_fetch_dir/repo" rev-parse HEAD > "$cse_fetch_dir/patch_miniforge_trust.commit"
@@ -258,7 +257,7 @@ Start with a fresh shell when switching between GCC and Intel setups so old
 activation/export settings do not select the previous installation or CA file.
 
 ```bash
-python3 patch_miniforge_trust.py --version  # revision 47 or newer
+python3 patch_miniforge_trust.py --version  # revision 48 or newer
 python3 patch_miniforge_trust.py --base-guide
 ```
 

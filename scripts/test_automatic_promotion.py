@@ -141,6 +141,20 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.assertEqual(self.installed['numpy']['build'],'py314')
   self.assertFalse(m.blocked_pem_entries((self.base/'ssl/cacert.pem').read_text()))
 
+ def test_python_315_requires_explicit_review_and_is_saved_for_apply(self):
+  self.target_series='3.15'
+  result,output=self.command('--promote')
+  self.assertEqual(result,2,output)
+  self.assertIn('stable 3.12',output)
+  result,output=self.command('--promote','--python','3.15')
+  self.assertEqual(result,0,output)
+  self.assertTrue(any('python>=3.15.2,<3.16.0a0' in values for values,env in self.calls
+                      if '--dry-run' in values and values[0]=='create'))
+  result,output=self.command('--promote','--apply')
+  self.assertEqual(result,0,output)
+  self.assertIn('| Python 3.15',output)
+  self.assertEqual(self.installed['python']['version'],'3.15.2')
+
  def test_saved_review_can_be_reported_without_module_access_or_network(self):
   self.assertEqual(self.command('--promote')[0],0);root=self.review_root();self.calls.clear()
   with patch.object(m,'find_base',side_effect=AssertionError('No module lookup')):

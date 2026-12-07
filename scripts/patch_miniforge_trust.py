@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CSE Miniforge certificate maintenance, revision 47 (2026-12-07).
+"""CSE Miniforge certificate maintenance, revision 48 (2026-12-07).
 
 Python 3.8+, standard library for maintenance. YAML comparison reuses an existing
 ruamel.yaml/PyYAML parser, locally or in the selected Miniforge. Run maintenance
@@ -246,10 +246,16 @@ MINIMUM = {'ca-certificates':'2026.10.19', 'certifi':'2026.10.19',
            'pip':'26.2.2', 'uv':'0.13.4', 'sigstore':'4.5.1'}
 CONDA_MINIMUM = '26.9.4'
 # First CPython releases with the eMudhra intermediate-key block (CVE-2026-115557).
-BASE_PYTHON_MINIMUMS = {'3.12': '3.12.16', '3.14': '3.14.10'}
+BASE_PYTHON_MINIMUMS = {
+    '3.11': '3.11.18',
+    '3.12': '3.12.16',
+    '3.13': '3.13.18',
+    '3.14': '3.14.10',
+    '3.15': '3.15.2',
+}
 DEFAULT_BASE_PYTHON = '3.12'
-SCRIPT_REVISION = 47
-BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 47)
+SCRIPT_REVISION = 48
+BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 48)
 
 Use the updated standalone script. Load the intended site/compiler and Miniforge
 module. Run as the maintenance account (cse group), never root. No old stage path,
@@ -257,14 +263,14 @@ Miniforge replacement or preliminary package update is needed.
 
 1. Review/approve:
    python3 patch_miniforge_trust.py --promote --python 3.12
-   Use --python 3.14 to stay on 3.14 or move back from 3.15.
-   Keep Python 3.15 out of this rollout. The approved choices are 3.12 and 3.14.
+   Pick a supported series from 3.11 through 3.15. To select Python 3.15, run:
+   python3 patch_miniforge_trust.py --promote --python 3.15
    The script discovers the loaded base, chooses a NEW private directory and
    automatically stages a full compatible refresh, including installed packages
    that were previously dependencies. It does this on every review, even after
-   an earlier rollout. Python 3.12 is the default. The eMudhra fix requires
-   3.12.16+ within 3.12 or 3.14.10+ within 3.14 (CVE-2026-115557). Conda selects
-   a compatible stable patch and dependent builds. Review changes and require
+   an earlier rollout. Python 3.12 is the default. Conda selects a compatible
+   stable patch within the chosen series with the eMudhra fix (CVE-2026-115557).
+   Review changes and require
    Review READY. Missing packages may be explicitly requested with, for example,
    --promote --add-package mpi4py; that addition is saved in the review.
 
@@ -4040,7 +4046,7 @@ def automatic_promotion(args):
                 if approval_snapshot(base,args)!=review['source_snapshot']:
                     raise RuntimeError('Installation or CA sources changed since review; run --promote again')
                 logroot=new_review_directory(base,root,args.log_dir,prefix='apply-')
-                print('Applying saved review: '+str(root),flush=True)
+                print('Applying saved review: '+str(root)+' | Python '+args.python_series,flush=True)
                 if review['kind']=='stage':
                     stage=Path(review['stage'])
                     if any(hashlib.sha256((stage/name).read_bytes()).hexdigest()!=digest for name,digest in review['stage_files_sha256'].items()):
@@ -4120,7 +4126,7 @@ def main(argv=None):
     ap.add_argument('--verify-user',type=Path,metavar='NEW_HOME_DIR',help='Post-install online user checks in a new private home directory; no base updates or cse membership needed')
     ap.add_argument('--stage',type=Path,metavar='NEW_PRIVATE_DIR',help='Solve and install a fresh private base candidate with comparison reports; source base stays read only; no --apply needed')
     ap.add_argument('--python',dest='python_series',choices=tuple(BASE_PYTHON_MINIMUMS),
-                    help='Base Python series for --stage or --promote. This rollout excludes Python 3.15 and newer. New reviews default to 3.12. Apply uses the saved choice.')
+                    help='Base Python series for --stage or --promote. New reviews default to 3.12. Specify --python 3.15 to select 3.15. Apply uses the saved choice.')
     ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',help='Omit this application request from --stage; repeatable; dependencies may still require it')
     ap.add_argument('--add-package',action='append',default=[],metavar='PACKAGE',help='Require an additional Conda package in --stage or automatic --promote; repeatable; included in the saved review')
     ap.add_argument('--promote','--approve',nargs='?',const=True,type=Path,metavar='OPTIONAL_STAGE_DIR',help='Without a path, automatically prepare/save a new review for the loaded base; add --apply to use its latest saved review. An explicit stage path still works')

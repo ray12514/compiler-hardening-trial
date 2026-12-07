@@ -2,7 +2,7 @@
 
 Copy `patch_miniforge_trust.py` and this `README.md` together from the shared
 handoff folder. This directory only needs those two files. Confirm the script
-prints revision 47 or newer with `python3 patch_miniforge_trust.py --version`.
+prints revision 48 or newer with `python3 patch_miniforge_trust.py --version`.
 Contact Ravon directly for a fresh copy or the detailed retrieval guide.
 Load the intended site/compiler and Miniforge module. Run with Python 3.8+ as the
 maintenance account (`cse` group), not root. The existing Miniforge installation
@@ -11,28 +11,24 @@ their first rollout and systems already updated.
 
 **1. Review/approve the plan.**
 
-Choose the Python series for this base and run one review command.
+Choose one supported Python series for this base. Prefer 3.12 or newer.
+A plain `--promote` defaults to 3.12. To select Python 3.15, explicitly run:
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.12
-python3 patch_miniforge_trust.py --promote --python 3.14
+python3 patch_miniforge_trust.py --promote --python 3.15
 ```
 
-The script finds the loaded base, chooses a new private review directory, runs
-the necessary preparation/access checks, and stages a full compatible refresh.
-**Keep Python 3.15 and newer out of this rollout.** Choose 3.14 to keep an existing
-3.14 base on that series or to bring a base already on 3.15 back to 3.14. A plain
-`--promote` defaults to 3.12. Conda selects a compatible stable patch at or above **3.12.16**
-or **3.14.10** within the chosen series. Those releases added the TLS block for the
-compromised eMudhra intermediate keys (CVE-2026-115557). When changing series,
-dependent packages may need a lower version or a different build. Review those
-changes in `comparison.csv`.
+Use `--python 3.11`, `3.12`, `3.13`, or `3.14` to select another series.
+The script stages the review in a new private directory. Conda selects a stable
+patch within the chosen series, at or above the eMudhra fix minimum (3.11.18,
+3.12.16, 3.13.18, 3.14.10, or 3.15.2). Check the selected Python version and
+dependent changes in `comparison.csv`.
 Every installed Conda package name is retained, including former dependencies
 such as `mpi4py`, unless explicitly omitted or replaced by a documented migration.
 Package versions/builds may change together. Conflicts stop the review; packages
 are not silently dropped. Every new review refreshes packages, even after an
 earlier rollout. No old stage directory is needed.
-Run a fresh review with revision 47 and require **Review READY** before continuing.
+Run a fresh review with revision 48 and require **Review READY** before continuing.
 The review checks the candidate's running Python against its package record.
 
 **2. Apply that review.**
@@ -187,7 +183,7 @@ Miniforge setup and run as the account that owns the affected files. Confirm the
 printed `Base` path matches that installation before applying:
 
 ```bash
-python3 patch_miniforge_trust.py --version  # require revision 47 or newer
+python3 patch_miniforge_trust.py --version  # require revision 48 or newer
 python3 patch_miniforge_trust.py --permissions-only
 python3 patch_miniforge_trust.py --permissions-only --apply
 ```
