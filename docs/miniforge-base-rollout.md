@@ -1,13 +1,13 @@
 # Miniforge base rollout: team handoff
 
-Use the [short two-step README](miniforge-base-handoff.md) with revision 35 or newer.
+Use the [short two-step README](miniforge-base-handoff.md) with revision 47 or newer.
 Copy the updated script and README together; no repository checkout is needed on
 the target system. Load the intended site/compiler and Miniforge module first.
 
 ## Required sequence: review/approve, then apply
 
 ```bash
-python3 patch_miniforge_trust.py --promote
+python3 patch_miniforge_trust.py --promote --python 3.12  # or --python 3.14
 python3 patch_miniforge_trust.py --promote --apply
 ```
 
@@ -15,12 +15,30 @@ Review the first command's planned changes and require **Review READY** before
 running the second. No old stage path, separate staging command, or preliminary
 package update is needed. `--approve` is an alias for `--promote`.
 
-An already updated base keeps its installed Conda, Python and application versions/
-builds. Missing curl is matched to installed libcurl, with missing dependencies
-added as needed. A matching installed pair skips package solve/installation.
-Existing maintenance markers and stage directories are not prerequisites. For an
-initial rollout or unmet security minimums, private candidate staging and its
-promotion preview run automatically; review those additional changes.
+Use revision 47 on every system, including installations that ran an earlier
+rollout. Start with a fresh review and choose `--python 3.12` or `--python 3.14`.
+Keep Python 3.15 and newer out of this rollout. On a base already on 3.15, choose
+`--python 3.14` to bring it back to 3.14 and review the dependent build changes.
+A plain `--promote` selects 3.12. The base solve uses
+`python>=3.12.16,<3.13.0a0` or `python>=3.14.10,<3.15.0a0`, respectively, and
+verifies a stable patch release in the chosen series. The private candidate and
+applied base also check the running interpreter. The minimum releases added a
+TLS block for the compromised eMudhra intermediate keys (CVE-2026-115557).
+Apply reads the saved choice. To switch series, create a new review. The Python
+option also works with `--stage NEW_DIR` for a manual private candidate.
+
+Conda resolves Python and its dependent builds together. Review `comparison.csv`
+for version and build changes when moving between Python series. The site must
+have the compatible packages in its approved channels or offline mirror. Resolve
+any reported conflicts before applying. For tools previously installed with pip,
+review their compatibility with the chosen Python series separately.
+
+Every new review stages a full compatible refresh, including packages previously
+installed as dependencies. Existing package names are required unless explicitly
+omitted or replaced by a documented migration; their old versions/builds are not
+frozen. A conflicting or unavailable requirement stops review rather than silently
+dropping that package. This also applies to already maintained bases. The focused
+`--repair-curl` command retains its narrower purpose.
 
 Apply finds the saved review for the loaded installation. It uses the reviewed
 package versions/builds/checksums, includes the filtered OS-to-native-PEM merge,
@@ -37,8 +55,8 @@ artifacts. An unsuccessful new review cannot select an older ready review.
 
 If the base, selected CA inputs, script revision or saved plan changes between
 review and apply, the operation stops: run the same review command again, then
-apply. After a successful apply, a later maintenance pass starts with a new
-review; it does not need to rebuild an already updated base. Installation-specific
+apply. After a successful apply, a later refresh starts with a new private
+candidate and review. Installation-specific
 records prevent a GCC review from being used for an Intel prefix or another host.
 Different machines do not need identical package versions.
 
@@ -48,9 +66,158 @@ status and owner/access skips; group membership cannot change another owner's
 files. Other environments and the Miniforge installer are kept. Shared prefixes
 mounted on several machines should be maintained once, without competing updates.
 
+## Find previous package inventories and restore a missing request
+
+As the account that performed the earlier update, run:
+
+```bash
+python3 patch_miniforge_trust.py --find-records mpi4py
+```
+
+This read-only lookup searches `~/.cse-trust-reviews/` and `~/.cse-trust-logs/`.
+It prints the recorded base and status, before/after package identities and full
+inventory paths. Use `--log-dir PATH` to include a custom saved location. It does
+not require a loaded module or maintenance group. An optional positional base
+path filters the results to that installation.
+
+Private stages save `source-packages.json` and `candidate-packages.json`.
+Applied runs save `000-before-packages.json`, `000-before-explicit.txt`, a copy of
+`conda-meta/history`, and a verified `000-after-packages.json` when the package
+transaction succeeds. Under automatic reviews these are nested in the review's
+`stage/`, `preview/`, and `apply-*/promotion/` directories. Earlier revisions and
+failed runs may have incomplete evidence: `not captured` is different from
+`absent`. These are inventories/configuration records, not complete binary
+backups. Conda inventories do not establish which pip-only packages were present.
+
+Revision 41 selected only graph roots and explicit history requests for a fresh
+candidate; a package such as `mpi4py` could disappear if its old parent stopped
+depending on it. It also switched maintained bases to version-preserving curl
+maintenance. Revision 42 retains installed Conda names and performs a full refresh
+for every new automatic review. An older unpromoted candidate that omits installed
+names without recorded omissions/replacements is rejected.
+
+If a package was already removed, explicitly add its name to a new reviewed solve:
+
+```bash
+python3 patch_miniforge_trust.py --promote --add-package mpi4py
+python3 patch_miniforge_trust.py --promote --apply
+```
+
+Require **Review READY** and review the complete proposed package/MPI changes
+between these commands. The addition is retained in the saved review; apply
+checks that exact candidate. `--add-package` is repeatable and is also supported
+with `--stage NEW_DIR`. It cannot amend an already staged plan. Review failures
+do not trigger a pip fallback or a base transaction. A successful solve selects
+compatible versions; it does not promise every independent upstream latest
+release. The target system still needs its normal user/MPI runtime verification.
+
+## Compare the original installation specification with the updated base
+
+The original Conda YAML or text package request is sufficient. No historical
+installed inventory and no separate required-name list are needed. With the
+intended updated base loaded:
+
+```bash
+python3 patch_miniforge_trust.py \
+  --compare-spec /saved/original-environment.yml \
+  --comparison-output /new/private/request-comparison
+```
+
+For the original text package list, pass that file to `--compare-spec` instead.
+The command treats each listed Conda package as required. If `mpi4py` is listed
+but absent now, it reports `missing-required` and prints a new candidate-review
+command using `--promote --add-package mpi4py`. Automatically resolved
+dependencies can differ; packages not named in the original file are reported
+as `not-listed`, not claimed to be new additions. The input YAML field named
+`dependencies` contains the requested package specifications, not an enumeration
+of all dependencies that the solver previously installed.
+
+An optional positional prefix selects the actual current installation. The
+YAML's old `name`, `prefix`, channels and variables do not select or configure
+that current installation. Parsing uses safe ruamel.yaml/PyYAML in the running
+Python, or an isolated read-only parser subprocess in the selected Miniforge if
+needed. It downloads nothing. Conda pip subsections are rejected for separate
+review rather than silently treated as Conda-managed packages.
+
+The comparison checks package presence and reports exact requested version/build
+identity differences separately. It does not enforce arbitrary version ranges
+or test imports/MPI behavior. For checking the original file's complete version/
+build constraints, Conda's native command is
+`conda compare --prefix /current/base original-environment.yml`. A missing
+package is not proof that it is unavailable; use the printed reviewed-candidate
+command to test compatible installation before deciding whether to apply.
+
+## Optional comparison using an installed-package inventory
+
+Revision 43 adds an optional read-only control. For example, with the intended
+base loaded:
+
+```bash
+python3 patch_miniforge_trust.py \
+  --compare-baseline /saved/source-packages.json \
+  --required-packages /saved/required-packages.txt \
+  --comparison-output /new/private/baseline-report
+```
+
+The first input supplies original package identities. It may be the script's
+`source-packages.json` or `000-before-packages.json`, a `conda list --json` export,
+an environment JSON export, or an `@EXPLICIT` package URL export. A full inventory
+does not establish which packages were requested as applications. An explicit
+artifact export also contains dependencies; its name is not an intent claim.
+
+The optional second input declares the package names CSE requires. It accepts one
+Conda name/spec per line, a JSON array of name/spec strings, environment JSON
+specifications, or an object containing `required_packages` or `explicit_requests`.
+A full record inventory is rejected as a required-name list. A package can be
+both explicitly required and a dependency; the explicit requirement wins.
+The required-name list determines the comparison contract only; it does not
+automatically relax update retention or authorize package removal.
+
+| Observed condition | Comparison result |
+| --- | --- |
+| Required name absent | `missing-required`; exit 1 |
+| Other baseline name absent with a required-name manifest | `missing-not-required`; visible for review |
+| Baseline name absent with no manifest of required names | `missing-unclassified`; exit 1 |
+| Name present with a different exact version/build | `changed-version` or `changed-build`; not itself a failure |
+
+Without a required-name manifest, no missing original names is required for exit
+0. `required_by` in the JSON report shows old dependency relationships where the
+inventory contains them; graph position is not proof of application intent.
+The comparison evaluates names and exact version/build identity differences, not
+arbitrary MatchSpec constraints, channel equivalence, imports or MPI ABI behavior.
+Pip-only entries are rejected with a separate-audit message rather than silently
+treated as Conda requirements.
+
+Use `--current-inventory /saved/current.json` instead of a live prefix to compare
+two saved files without module or Conda access. A positional prefix selects a
+specific current installation without loading a module. The report directory
+must be new and outside Conda environments; files are private JSON, CSV and
+Markdown. The comparison performs no package search, solve, installation or
+base writes. Missing does not establish unavailable. For YAML environment files,
+Conda also provides its native `conda compare --prefix /current/base original.yml`,
+which checks the specifications in that file, including version/build constraints.
+
+For future known-good baselines, retain both a full inventory and a reviewed
+application contract. `conda export --from-history --format=environment-json`
+exports recorded requests, but bulk installs and previous maintenance snapshots
+can include every dependency in that history. Review it rather than treating the
+history as a definitive CSE service contract. After a package has been lost, a
+current export cannot replace original evidence of intended functionality.
+
+The report prints a new `--promote --add-package ...` review command for missing
+required names. Running that prepares a candidate under the normal channel and
+review controls; it is the joint dependency solve, not the inventory comparison,
+that tests installability. Review MPI selection and verify the target runtime
+before claiming restored user functionality. Apply remains a separate step.
+
+Primary references: [Conda compare](https://docs.conda.io/projects/conda/en/stable/commands/compare.html),
+[Conda export and --from-history](https://docs.conda.io/projects/conda/en/stable/commands/export.html).
+
 ## 1. Retrieve the script and short README, then load the intended setup
 
-Use your usual GitHub SSH access. Run this from the intended handoff directory.
+Use your usual GitHub SSH access. Run this from the intended handoff directory,
+including an existing export folder. The command checks the fetched revision
+before replacing the two files.
 It writes the standalone script and short guide (`README.md`) into that current
 directory, along with their source commit record. No repository checkout is kept:
 
@@ -64,15 +231,26 @@ directory, along with their source commit record. No repository checkout is kept
     git@github.com:ray12514/compiler-hardening-trial.git \
     "$cse_fetch_dir/repo"
   git -C "$cse_fetch_dir/repo" show HEAD:scripts/patch_miniforge_trust.py \
-    > ./patch_miniforge_trust.py
+    > "$cse_fetch_dir/patch_miniforge_trust.py"
   git -C "$cse_fetch_dir/repo" show HEAD:docs/miniforge-base-handoff.md \
-    > ./README.md
-  git -C "$cse_fetch_dir/repo" rev-parse HEAD > ./patch_miniforge_trust.commit
+    > "$cse_fetch_dir/README.md"
+  cse_version="$(python3 "$cse_fetch_dir/patch_miniforge_trust.py" --version)"
+  if ! test "${cse_version##* }" -ge 47; then
+    echo "Expected Miniforge script revision 47 or newer. Fetched $cse_version." >&2
+    exit 1
+  fi
+  git -C "$cse_fetch_dir/repo" rev-parse HEAD > "$cse_fetch_dir/patch_miniforge_trust.commit"
+  cp "$cse_fetch_dir/patch_miniforge_trust.py" "$cse_fetch_dir/README.md" \
+    "$cse_fetch_dir/patch_miniforge_trust.commit" .
+  echo "$cse_version"
 )
 ```
 
 The script and README come from the same commit. Open `README.md` for the short
-step-by-step sequence; copy these files together when handing off to a teammate.
+step-by-step sequence. If the target system lacks Git or repository access, run
+retrieval on your workstation and transfer the script and README together via
+your normal shared folder or SSH copy. The commit record is optional for the
+teammate.
 
 Omit `--filter=blob:none` if the site's Git is too old to support it. Load the
 site's usual environment/compiler modules, then its intended Miniforge module.
@@ -80,7 +258,7 @@ Start with a fresh shell when switching between GCC and Intel setups so old
 activation/export settings do not select the previous installation or CA file.
 
 ```bash
-python3 patch_miniforge_trust.py --version  # revision 35 or newer
+python3 patch_miniforge_trust.py --version  # revision 47 or newer
 python3 patch_miniforge_trust.py --base-guide
 ```
 

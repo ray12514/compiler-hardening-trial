@@ -1,22 +1,39 @@
 # Update the loaded Miniforge base
 
-Use this folder's updated `patch_miniforge_trust.py` and `README.md` (revision 41+).
+Copy `patch_miniforge_trust.py` and this `README.md` together from the shared
+handoff folder. This directory only needs those two files. Confirm the script
+prints revision 47 or newer with `python3 patch_miniforge_trust.py --version`.
+Contact Ravon directly for a fresh copy or the detailed retrieval guide.
 Load the intended site/compiler and Miniforge module. Run with Python 3.8+ as the
 maintenance account (`cse` group), not root. The existing Miniforge installation
-and other environments are kept; no preliminary package update is required.
+and other environments are kept. The same commands apply to systems waiting for
+their first rollout and systems already updated.
 
 **1. Review/approve the plan.**
 
+Choose the Python series for this base and run one review command.
+
 ```bash
-python3 patch_miniforge_trust.py --promote
+python3 patch_miniforge_trust.py --promote --python 3.12
+python3 patch_miniforge_trust.py --promote --python 3.14
 ```
 
 The script finds the loaded base, chooses a new private review directory, runs
-the necessary preparation/access checks, and shows the remaining package changes.
-An already updated base keeps installed versions/builds and adds missing matched
-curl/dependencies. It does not need an old stage directory or a base rebuild.
-For an initial/security refresh, any needed private staging runs automatically.
-Review the output and require **Review READY** before continuing.
+the necessary preparation/access checks, and stages a full compatible refresh.
+**Keep Python 3.15 and newer out of this rollout.** Choose 3.14 to keep an existing
+3.14 base on that series or to bring a base already on 3.15 back to 3.14. A plain
+`--promote` defaults to 3.12. Conda selects a compatible stable patch at or above **3.12.16**
+or **3.14.10** within the chosen series. Those releases added the TLS block for the
+compromised eMudhra intermediate keys (CVE-2026-115557). When changing series,
+dependent packages may need a lower version or a different build. Review those
+changes in `comparison.csv`.
+Every installed Conda package name is retained, including former dependencies
+such as `mpi4py`, unless explicitly omitted or replaced by a documented migration.
+Package versions/builds may change together. Conflicts stop the review; packages
+are not silently dropped. Every new review refreshes packages, even after an
+earlier rollout. No old stage directory is needed.
+Run a fresh review with revision 47 and require **Review READY** before continuing.
+The review checks the candidate's running Python against its package record.
 
 **2. Apply that review.**
 
@@ -24,12 +41,14 @@ Review the output and require **Review READY** before continuing.
 python3 patch_miniforge_trust.py --promote --apply
 ```
 
-It automatically finds the saved review for this installation. Apply installs
-only the reviewed package set, merges OS CAs into native Miniforge PEMs through
+It automatically finds the saved review for this installation and uses its
+Python choice. Apply installs the exact reviewed package set, merges OS CAs into native Miniforge PEMs through
 the incident certificate/key filter, and normalizes eligible base/link permissions.
 RHEL and SUSE certificate paths are detected locally. Known eMudhra incident
 certificates/keys are filtered before writing; OS trust files stay unchanged.
-Read the final status and any owner/access review notes.
+Check the final status and the `Installed base Python verified` line. Read any
+owner/access notes. The rollout covers Conda-managed packages in base. Review
+tools installed separately with pip for compatibility with the chosen series.
 
 Reviews default to `~/.cse-trust-reviews/`, separated by host and installation.
 Each review/apply gets a new directory; existing records are preserved. Optional
@@ -37,6 +56,103 @@ Each review/apply gets a new directory; existing records are preserved. Optional
 If the base or CA sources changed after review, rerun step 1, then step 2.
 Use the normal maintenance window/recovery arrangements and stop concurrent base
 updates/jobs before applying. Repeat for each distinct GCC/Intel installation.
+
+**Find what was installed before an earlier update.** Run as the account that
+performed that update:
+
+```bash
+python3 patch_miniforge_trust.py --find-records mpi4py
+```
+
+This reads saved inventories under `~/.cse-trust-reviews/` and
+`~/.cse-trust-logs/`, showing the base, recorded status, package version/build
+before and after, and full inventory paths. Add `--log-dir PATH` to search another
+saved location. `absent` means the captured inventory lacks that package;
+`not captured` means no inventory was saved for that side. A private candidate
+does not establish that it was applied. These are metadata snapshots, not full
+copies of the old installation. Conda inventories do not cover pip-only packages.
+
+**Compare the original installation request with the updated base.**
+
+If you have the original YAML or text file listing what was requested for the old
+installation, that file alone is enough. No original installed-package inventory
+or second requirements file is needed. With the intended current base loaded:
+
+```bash
+python3 patch_miniforge_trust.py --compare-spec /saved/original-environment.yml
+```
+
+For a Conda text package list, use `--compare-spec /saved/original-packages.txt`.
+Every named Conda package in the original file is required in this check. A
+missing `mpi4py` is reported as `missing-required` if it is listed there, and the
+report prints a candidate-review command requesting it. Dependencies the solver
+pulled in automatically do not need to match an old inventory. Current packages
+outside the original list are `not-listed`, not presumed newly added.
+
+Add `--comparison-output /new/report` to save JSON/CSV/Markdown output. To target
+an installation explicitly, put its prefix before `--compare-spec`. An original
+YAML `prefix:` does not select or modify the current installation. YAML parsing
+uses safe ruamel.yaml/PyYAML locally, or the selected Miniforge's existing parser;
+it does not install a parser. Pip subsections require a separate audit.
+
+This is a presence check, with requested exact version/build differences shown
+separately. Version ranges, imports, and MPI compatibility are not checked.
+Conda's native `conda compare --prefix /current/base original-environment.yml`
+also checks the file's version/build constraints when that stricter comparison
+is wanted. Missing names do not establish repository unavailability; the new
+candidate solve tests joint installability. No base changes occur during compare.
+
+**Optional: compare a saved installed-package inventory.** This is a different
+input type, useful only if such a snapshot exists:
+
+```bash
+python3 patch_miniforge_trust.py --compare-baseline /saved/source-packages.json
+```
+
+This only reads inventories. It accepts saved script inventories, `conda list
+--json` output, environment JSON exports, and `@EXPLICIT` package URL lists.
+To compare two saved files, add `--current-inventory /saved/current.json`.
+To save private JSON/CSV/Markdown reports, add `--comparison-output /new/report`.
+Saved comparisons do not establish what is installed now.
+
+Use `--required-packages /saved/required-packages.txt` to declare the application
+contract: one Conda package name/spec per line, or a JSON name/spec list or
+from-history environment JSON. Names such as `mpi4py` are required even if they
+were also dependencies of another package. Other missing baseline names remain
+visible as `missing-not-required`; that does not prove they were dependencies.
+Without a required-name manifest, missing packages are `missing-unclassified`
+and need review. An `@EXPLICIT` inventory includes dependencies and cannot serve
+as the required-name manifest. Pip-only records/sections need a separate audit.
+
+A new known-good environment can export its recorded requests using
+`conda export --from-history --format=environment-json`. Review that list before
+adopting it as the CSE contract: bulk installers and all-package updates can put
+dependency names into request history. Exporting the current environment after
+loss is not a substitute for the original baseline. A curated required-name list
+is the clearest record of the applications CSE intends to supply.
+
+The comparison reports presence and version/build changes, not satisfiability of
+version constraints or repository availability. It prints a candidate review
+command for missing required names. Use the normal staged review to test their
+joint installability; MPI runtime compatibility still needs target-system checks.
+Comparison exit codes: 0 = no missing required names (or, without a manifest, no
+missing baseline names); 1 = missing required/unclassified names; errors exit 2.
+This optional comparison does not relax the updater's conservative retention
+policy or automatically change any package.
+
+If `mpi4py` was already removed, it cannot be inferred from the current base.
+Request it explicitly in a new review, then apply only after reviewing the plan:
+
+```bash
+python3 patch_miniforge_trust.py --promote --add-package mpi4py
+python3 patch_miniforge_trust.py --promote --apply
+```
+
+The additional request is saved with the review and solved with the other
+packages through the approved Conda channels. An unavailable or incompatible
+package stops review. Confirm the selected MPI implementation matches the
+intended user setup before applying. `--repair-curl` remains a focused repair;
+it is not the full refresh command.
 
 **User check in the SCSC environment (after apply).**
 
@@ -71,7 +187,7 @@ Miniforge setup and run as the account that owns the affected files. Confirm the
 printed `Base` path matches that installation before applying:
 
 ```bash
-python3 patch_miniforge_trust.py --version  # require revision 41 or newer
+python3 patch_miniforge_trust.py --version  # require revision 47 or newer
 python3 patch_miniforge_trust.py --permissions-only
 python3 patch_miniforge_trust.py --permissions-only --apply
 ```

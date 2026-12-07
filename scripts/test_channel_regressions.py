@@ -165,7 +165,7 @@ class PermissionHoldTests(unittest.TestCase):
     holds=m.permission_holds(prefix,meta)
     self.assertEqual(set(holds),{'qt-tools'});self.assertIn('__pycache__',holds['qt-tools']['path'])
     specs,constraint=m.permission_hold_specs(meta,['qt-tools','python','certifi>='+m.MINIMUM['certifi']],holds)
-    self.assertIn('qt-tools=1=old',specs);self.assertEqual(constraint,'python=3.12.*')
+    self.assertIn('qt-tools=1=old',specs);self.assertEqual(constraint,m.base_python_spec())
     self.assertIn('certifi>='+m.MINIMUM['certifi'],specs)
     self.assertEqual(cache.read_bytes(),b'original cache');self.assertEqual(cache.stat().st_ino,before.st_ino)
     self.assertEqual(cache.parent.stat().st_mode&0o777,0o555)
@@ -588,26 +588,27 @@ class XkbMigrationTests(unittest.TestCase):
   self.assertEqual(category,'Package file collision');self.assertIn('manifest',advice)
 
 class BaseUpdatePolicyTests(unittest.TestCase):
- def test_base_can_ignore_all_pins_without_retaining_old_dependency_or_boost_names(self):
+ def test_base_ignores_version_pins_but_retains_names_and_migrates_boost(self):
   meta={'app':{'depends':['dependency']},'dependency':{},'boost':{'channel':'conda-forge'}}
   with tempfile.TemporaryDirectory() as directory:
    p=pathlib.Path(directory);(p/'conda-meta').mkdir();(p/'conda-meta/pinned').write_text('dependency==1\nboost==1.82\n')
    intent=m.base_package_intent(meta,p,{'pinned_packages':['certifi==2024.12.14']},ignore_pins=True)
-   self.assertEqual(set(intent['roots']),{'app','libboost-python-devel'})
+   self.assertEqual(set(intent['roots']),{'app','dependency','libboost-python-devel'})
    self.assertEqual(intent['pinned_packages'],[])
    self.assertEqual(set(intent['ignored_pins']),{'dependency==1','boost==1.82','certifi==2024.12.14'})
- def test_dependency_graph_preserves_applications_without_forcing_old_dependencies(self):
+ def test_all_installed_names_are_required_without_old_version_constraints(self):
   meta={n:{'version':'1','build':'0','depends':deps} for n,deps in {
    'conda':['python','old-solver-runtime'],'python':['libffi'],'jupyter':['jupyter_core','python'],
    'jupyter_core':['python'],'numpy':['python','old-blas'],'old-blas':[],'libffi':[],
    'old-solver-runtime':[],'standalone-tool':[]}.items()}
   intent=m.base_package_intent(meta)
-  self.assertEqual(set(intent['roots']),{'conda','python','jupyter','numpy','standalone-tool'})
+  self.assertEqual(set(intent['roots']),set(meta))
   targets,allowed,specs=m.plan_specs(meta,False,broad=True)
-  self.assertNotIn('old-blas',specs);self.assertNotIn('old-solver-runtime',specs)
+  self.assertIn('old-blas',specs);self.assertIn('old-solver-runtime',specs)
+  self.assertFalse(any(spec.endswith('=1=0') for spec in specs))
  def test_dependency_cycles_and_isolated_packages_are_retained(self):
   meta={n:{'depends':deps} for n,deps in {'a':['b'],'b':['a','child'],'child':[],'isolated':[]}.items()}
-  self.assertEqual(set(m.base_package_intent(meta)['roots']),{'a','b','isolated'})
+  self.assertEqual(set(m.base_package_intent(meta)['roots']),set(meta))
  def test_history_keeps_explicit_dependency_requests_and_ignores_full_snapshots(self):
   meta={'app':{'depends':['dep']},'dep':{'depends':[]}}
   with tempfile.TemporaryDirectory() as directory:
@@ -615,11 +616,14 @@ class BaseUpdatePolicyTests(unittest.TestCase):
    history=p/'conda-meta/history'
    snapshot="==> 2024-01-01 <==\n+conda-forge::app-1-0\n+conda-forge::dep-1-0\n# update specs: ['app=1=0', 'dep=1=0']\n"
    history.write_text(snapshot)
-   self.assertEqual(m.base_package_intent(meta,p)['roots'],['app'])
+   self.assertEqual(m.history_roots(p,meta),set())
+   self.assertEqual(m.base_package_intent(meta,p)['roots'],['app','dep'])
    history.write_text(snapshot+"==> 2024-02-01 <==\n# update specs: ['dep>=1']\n")
+   self.assertEqual(m.history_roots(p,meta),{'dep'})
    self.assertEqual(m.base_package_intent(meta,p)['roots'],['app','dep'])
    history.write_text(history.read_text()+"==> 2024-03-01 <==\n# remove specs: ['dep']\n")
-   self.assertEqual(m.base_package_intent(meta,p)['roots'],['app'])
+   self.assertEqual(m.history_roots(p,meta),set())
+   self.assertEqual(m.base_package_intent(meta,p)['roots'],['app','dep'])
  def test_explicit_pins_protect_dependencies_from_pruning(self):
   meta={'app':{'depends':['dep','other']},'dep':{},'other':{}}
   with tempfile.TemporaryDirectory() as directory:
@@ -653,7 +657,7 @@ class BaseUpdatePolicyTests(unittest.TestCase):
  def test_base_plan_unpins_applications_and_updates_conda(self):
   meta={n:{'version':v,'build':'0'} for n,v in [('conda','24.11.2'),('python','3.12.8'),('numpy','1.0'),('pip','24.3.1')]}
   targets,allowed,specs=m.plan_specs(meta,False,broad=True)
-  self.assertIsNone(allowed);self.assertEqual(targets,set(meta)|{'curl'});self.assertIn('numpy',specs);self.assertIn('python',specs);self.assertIn('conda>=26.9.4',specs);self.assertIn('pip>='+m.MINIMUM['pip'],specs)
+  self.assertIsNone(allowed);self.assertEqual(targets,set(meta)|{'curl'});self.assertIn('numpy',specs);self.assertIn(m.base_python_spec(),specs);self.assertIn('conda>=26.9.4',specs);self.assertIn('pip>='+m.MINIMUM['pip'],specs)
  def test_other_prefix_retains_pins(self):
   meta={n:{'version':v,'build':'0'} for n,v in [('conda','24.11.2'),('python','3.12.8'),('numpy','1.0'),('pip','24.3.1')]}
   targets,allowed,specs=m.plan_specs(meta,False)
@@ -728,7 +732,7 @@ class BaseTransactionTests(unittest.TestCase):
      installed[name]={'name':name,'version':'1.5.12','build':'0','channel':'conda-forge'};updates[name]='2.5.0'
     for name,value in [('python','3.12.8'),('jupyter_core','5.7.2'),('libboost-python','1.85.0')]:
      installed[name]={'name':name,'version':value,'build':'old','channel':'conda-forge'}
-     updates[name]={'python':'3.14.0','jupyter_core':'5.9.1','libboost-python':'1.88.0'}[name]
+     updates[name]={'python':m.BASE_PYTHON_MINIMUMS[m.DEFAULT_BASE_PYTHON],'jupyter_core':'5.9.1','libboost-python':'1.88.0'}[name]
    if prune_dependency:
     installed['legacy-runtime']={'name':'legacy-runtime','version':'1','build':'0','channel':'conda-forge'}
     installed['numpy']['depends']=['legacy-runtime']
@@ -761,7 +765,7 @@ class BaseTransactionTests(unittest.TestCase):
       return subprocess.CompletedProcess(cmd,0,'',json.dumps({'exception_name':'CondaExitZero','message':'Package caches prepared; transaction cancelled'}))
      elif '--dry-run' in cmd:
       held=set(json.loads(kwargs['env'].get('CSE_CONDA_PERMISSION_HOLDS','{}')).get('packages',()))
-      if held and 'python' in updates:updates['python']='3.12.10'
+      if held and 'python' in updates:updates['python']=m.BASE_PYTHON_MINIMUMS[m.DEFAULT_BASE_PYTHON]
       links=[dict(installed[n],version=v) for n,v in updates.items() if n not in held or touch_hold]
       if stale_plan:links[0]['version']=installed['conda']['version']
       output={'success':True,'actions':{'LINK':links}}
@@ -777,7 +781,7 @@ class BaseTransactionTests(unittest.TestCase):
       if xkb_layout:
        new=base/'share/xkeyboard-config-2/geometry';new.mkdir(parents=True);(new/'hp').write_text('new map');(base/m.XKB_PATH).symlink_to(m.XKB_LINK)
       save();output={'success':True}
-    elif '-c' in cmd:output={'python':[3,14,0],'packages':{},'bundles':{}}
+    elif '-c' in cmd:output={'python':list(m.version(installed['python']['version'])) if 'python' in installed else [],'packages':{},'bundles':{}}
     else:output={'success':True}
     return subprocess.CompletedProcess(cmd,0,json.dumps(output),'')
    scope=[] if default_scope else ['--all-envs'] if all_envs else ['--only',str(other)] if only else ['--base-only']
@@ -805,7 +809,7 @@ class BaseTransactionTests(unittest.TestCase):
   self.assertEqual(len(installs),2);self.assertIn('--dry-run',installs[0]);self.assertIn('--update-all',installs[0])
   self.assertTrue(all('--no-pin' in cmd for cmd in installs))
   self.assertIn('libmamba',installs[0]);self.assertNotIn('--update-deps',installs[0])
-  for name in ('python','jupyter_core','libboost-python','mamba'):
+  for name in (m.base_python_spec(),'jupyter_core','libboost-python','mamba'):
    self.assertIn(name,installs[0]);self.assertFalse(any('::'+name in value for value in installs[0]))
   self.assertEqual(installed['conda']['version'],'26.9.4');self.assertEqual(installed['numpy']['version'],'2.0')
   self.assertEqual(row['conda_update']['status'],'updated');self.assertNotIn('conda_bootstrap',row)
@@ -815,7 +819,7 @@ class BaseTransactionTests(unittest.TestCase):
   self.assertEqual([h['name'] for h in row['permission_holds']],['qt-tools'])
   self.assertEqual(installed['qt-tools']['version'],'1');self.assertEqual(installed['conda']['version'],'26.9.4')
   self.assertEqual(installed['certifi']['version'],m.MINIMUM['certifi']);self.assertEqual(installed['numpy']['version'],'2.0')
-  self.assertEqual(row['permission_python_constraint'],'python=3.12.*')
+  self.assertEqual(row['permission_python_constraint'],m.base_python_spec())
   self.assertTrue(all('qt-tools=1=old' in c for c,e in calls if 'install' in c and '--dry-run' in c))
  def test_blocked_outdated_security_package_stops_before_any_install(self):
   result,row,calls,installed=self.run_loaded_base(manager_stack=True,blocked_package='security')
@@ -841,15 +845,14 @@ class BaseTransactionTests(unittest.TestCase):
   result,row,calls,installed=self.run_loaded_base(xkb_layout='custom')
   self.assertEqual(result,2);self.assertIn('untracked',' '.join(row['issues']));self.assertFalse(row['changes_started'])
   self.assertFalse(any('--yes' in c for c,e in calls))
- def test_full_base_update_prunes_unused_dependencies_and_verifies_actual_removal(self):
+ def test_full_base_update_refuses_unapproved_dependency_removal(self):
   result,row,calls,installed=self.run_loaded_base(prune_dependency=True)
-  self.assertEqual(result,0,row['issues']);self.assertNotIn('legacy-runtime',installed)
-  self.assertEqual([r['name'] for r in row['package_removals']],['legacy-runtime'])
+  self.assertEqual(result,2);self.assertIn('legacy-runtime',installed)
+  self.assertIn('Rejected package removal without replacement: legacy-runtime',' '.join(row['issues']))
   installs=[c for c,e in calls if 'install' in c]
   self.assertTrue(all('--prune' in c for c in installs))
-  self.assertFalse(any(any('legacy-runtime' in arg for arg in c) for c in installs))
-  result,row,calls,installed=self.run_loaded_base(prune_dependency=True,stale_removal=True)
-  self.assertEqual(result,2);self.assertIn('Installed packages differ',' '.join(row['issues']))
+  self.assertTrue(any('legacy-runtime' in c for c in installs))
+  self.assertFalse(any('--yes' in c for c in installs))
  def test_preview_is_local_and_does_not_load_solver_or_search(self):
   result,row,calls,installed=self.run_loaded_base(apply=False)
   self.assertEqual(result,0)

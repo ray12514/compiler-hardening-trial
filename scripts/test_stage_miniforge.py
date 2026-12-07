@@ -16,6 +16,32 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 
 class StageTests(unittest.TestCase):
+ def test_missing_application_can_be_added_as_an_explicit_reviewed_request(self):
+  roots,specs,omitted=m.stage_requests({'python':{}},{'roots':['python'],'replacements':[]},[],m.CONDA_MINIMUM,added=['mpi4py'])
+  self.assertIn('mpi4py',roots);self.assertIn('mpi4py',specs)
+  with self.assertRaisesRegex(RuntimeError,'both add and omit'):
+   m.stage_requests({'mpi4py':{}},{'roots':['mpi4py'],'replacements':[]},['mpi4py'],m.CONDA_MINIMUM,added=['mpi4py'])
+
+ def test_refresh_retains_mpi4py_when_old_parent_no_longer_requires_it(self):
+  meta={'research-suite':{'depends':['mpi4py']},'mpi4py':{}}
+  intent=m.base_package_intent(meta,ignore_pins=True)
+  roots,specs,omitted=m.stage_requests(meta,intent,[],m.CONDA_MINIMUM)
+  self.assertIn('mpi4py',roots)
+  self.assertIn('mpi4py',specs)
+  self.assertEqual(omitted,set())
+  # A new parent build can stop depending on mpi4py. That plan must fail
+  # retention validation before any candidate installation is attempted.
+  with self.assertRaisesRegex(RuntimeError,'mpi4py'):
+   m.verify_retained({n:('2','new') for n in roots if n!='mpi4py'},roots)
+
+ def test_repeat_stage_requests_application_updates_instead_of_exact_old_builds(self):
+  result,summary,comparison,review,calls=self.run_stage(maintenance=True)
+  self.assertEqual(result,0,summary['issues'])
+  creates=[argv[5:] for argv,env in calls if argv[5:6]==['create']]
+  self.assertIn('pyside6',creates[0])
+  self.assertFalse(any(value.startswith('pyside6=') for value in creates[0]))
+  self.assertTrue(any('search' in argv[5:] for argv,env in calls))
+
  def test_cli_stage_is_explicit_and_bypasses_shared_group_and_write_checks(self):
   with patch.object(m.sys,'argv',['script','/base','--stage','/private/candidate']),patch.object(m,'find_base',return_value=Path('/base')),patch.object(m,'stage_base',return_value=0) as stage,patch.object(m,'maintenance_gid') as group,patch.object(m,'maintainable') as write:
    self.assertEqual(m.main(),0)
@@ -60,7 +86,7 @@ class StageTests(unittest.TestCase):
    with self.subTest(name=name),self.assertRaises(RuntimeError):m.stage_requests({name:{}},intent,[name],'26.9.4')
   with self.assertRaisesRegex(RuntimeError,'Unknown'):m.stage_requests(meta,intent,['typo'],'26.9.4')
 
- def run_stage(self,skip=(),fail=None,change_source=False,offline=False,mirror=False,maintenance=False):
+ def run_stage(self,skip=(),fail=None,change_source=False,offline=False,mirror=False,maintenance=False,planned_python=None,python_series=None):
   with tempfile.TemporaryDirectory() as directory:
    root=Path(directory);base=root/'base';(base/'bin').mkdir(parents=True);(base/'conda-meta').mkdir()
    (base/'bin/conda').touch();(base/'bin/python').touch();(base/'conda-meta/history').write_text('original history')
@@ -72,7 +98,7 @@ class StageTests(unittest.TestCase):
     ('ca-certificates','2024.12.14',[]),('certifi','2024.12.14',['python']),('pip','24.3.1',['python']),
     ('pyside6','6.8.1',['qt6-main','python']),('qt6-main','6.8.1',['krb5']),('krb5','1.21.3',[]))}
    if maintenance:
-    current={'conda':m.CONDA_MINIMUM,'python':'3.12.9','conda-libmamba-solver':'26.10.0',**m.MINIMUM}
+    current={'conda':m.CONDA_MINIMUM,'python':'3.14.10','conda-libmamba-solver':'26.10.0',**m.MINIMUM}
     for name,record in meta.items():record['version']=current.get(name,record['version'])
     meta['libcurl']={'name':'libcurl','version':'8.23.0','build':'0','channel':'conda-forge','depends':[]}
     for record in meta.values():record.update(subdir='noarch',sha256='a'*64,md5='b'*32)
@@ -83,11 +109,11 @@ class StageTests(unittest.TestCase):
    for name,record in meta.items():(base/'conda-meta'/(name+'.json')).write_text(json.dumps(record))
    original={str(p.relative_to(base)):(p.read_bytes(),p.stat().st_ino,p.stat().st_mode) for p in base.rglob('*') if p.is_file()}
    args=SimpleNamespace(stage=root/'stage',stage_skip=list(skip),offline=offline,channel=[(root/'mirror').as_uri()] if mirror else [],ca_bundle=source,extra_ca=[])
+   args.python_series=python_series
    candidate=args.stage/'env';calls=[]
-   versions={'conda':'26.9.4','python':'3.14.0','conda-libmamba-solver':'26.10.0','ca-certificates':'2026.10.23',
+   versions={'conda':'26.9.4','python':planned_python or m.BASE_PYTHON_MINIMUMS[m.DEFAULT_BASE_PYTHON],'conda-libmamba-solver':'26.10.0','ca-certificates':'2026.10.23',
              'certifi':'2026.10.23','pip':'26.2.2','pyside6':'6.12.0','qt6-main':'6.12.0','krb5':'1.22.2'}
-   chosen={n:dict(meta[n],version=v,build='new') for n,v in versions.items() if not (skip and n in ('pyside6','qt6-main','krb5'))}
-   if maintenance:chosen=json.loads(json.dumps(meta))
+   chosen={n:dict(meta[n],version=v,build='new') for n,v in versions.items() if n not in skip}
    for name in ('curl','libcurl'):chosen[name]={'name':name,'version':'8.23.0','build':'0','channel':'conda-forge'}
    if maintenance:chosen['libcurl']=dict(meta['libcurl'])
    def fake(argv,**kwargs):
@@ -95,7 +121,10 @@ class StageTests(unittest.TestCase):
     if argv[4]==m.CURL_PROBE:
      if fail=='curl-probe':return subprocess.CompletedProcess(argv,1,'','Missing Conda curl executable')
      data={'version':'8.23.0','loaded_libcurl':'8.23.0'}
-    elif argv[4]==m.AUDIT:data={'packages':{},'bundles':{}}
+    elif argv[4]==m.AUDIT:
+     runtime=candidate if argv[0]==str(candidate/'bin/python') else base
+     python='3.14.10' if fail=='runtime' and runtime==candidate else m.records(runtime)['python']['version']
+     data={'python':list(map(int,python.split('.'))),'packages':{},'bundles':{}}
     elif values==['__cse_solver_probe__']:
      if fail=='probe' and argv[0]==str(candidate/'bin/python'):return subprocess.CompletedProcess(argv,1,'','Candidate cannot import solver')
      data={'success':True,'solver':'libmamba'}
@@ -144,18 +173,37 @@ class StageTests(unittest.TestCase):
   self.assertTrue(summary['source_metadata_unchanged']);self.assertTrue(summary['source_ca_unchanged'])
   self.assertFalse(summary['promotion_performed']);self.assertEqual([h['name'] for h in summary['source_permission_holds']],['pyside6'])
   creates=[argv[5:] for argv,env in calls if argv[5:6]==['create']]
-  self.assertEqual(len(creates),2);self.assertIn('pyside6',creates[0]);self.assertIn('python',creates[0]);self.assertIn('--no-pin',creates[0])
+  self.assertEqual(len(creates),2);self.assertIn('pyside6',creates[0]);self.assertIn('python>=3.12.16,<3.13.0a0',creates[0]);self.assertIn('--no-pin',creates[0])
   self.assertNotIn('python=3.12.*',creates[0]);self.assertFalse(any('pyside6=6.8.1' in value for value in creates[0]))
   krb=next(r for r in comparison if r['package']=='krb5');self.assertEqual((krb['before_version'],krb['after_version']),('1.21.3','1.22.2'))
   self.assertIn('No promotion',review)
 
- def test_already_updated_base_stages_only_missing_curl_without_latest_search(self):
+ def test_already_updated_base_refreshes_applications_and_adds_missing_curl(self):
   result,summary,comparison,review,calls=self.run_stage(maintenance=True)
   self.assertEqual(result,0,summary['issues'])
-  self.assertEqual([(row['package'],row['status']) for row in comparison if row['status']!='unchanged'],[('curl','added')])
-  self.assertFalse(any('search' in argv[5:] for argv,env in calls))
-  self.assertIn('preserve installed versions/builds',summary['package_policy'])
+  python=next(row for row in comparison if row['package']=='python')
+  self.assertEqual((python['before_version'],python['after_version']),('3.14.10','3.12.16'))
+  self.assertEqual(summary['verified_python'],'3.12.16')
+  self.assertEqual(next(row for row in comparison if row['package']=='pyside6')['after_version'],'6.12.0')
+  self.assertEqual(next(row for row in comparison if row['package']=='curl')['status'],'added')
+  self.assertTrue(any('search' in argv[5:] for argv,env in calls))
+  self.assertIn('refresh all installed Conda package names',summary['package_policy'])
   self.assertEqual(summary['certificate_status']['mode'],'native-pem')
+
+ def test_out_of_policy_solver_selection_never_installs_candidate(self):
+  for series,python in (('3.12','3.12.15'),('3.12','3.13.18'),('3.12','3.14.10'),('3.12','3.12.17rc1'),
+                        ('3.14','3.14.9'),('3.14','3.15.2'),('3.14','3.14.11rc1'),('3.14','3.12.16')):
+   with self.subTest(series=series,python=python):
+    result,summary,comparison,review,calls=self.run_stage(planned_python=python,python_series=series)
+    self.assertEqual(result,2)
+    self.assertIn('CVE-2026-115557',' '.join(summary['issues']))
+    self.assertFalse(any('--yes' in argv for argv,env in calls))
+
+ def test_python_runtime_must_match_candidate_package(self):
+  result,summary,comparison,review,calls=self.run_stage(fail='runtime')
+  self.assertEqual(result,2)
+  self.assertEqual(summary['status'],'verification-failed')
+  self.assertIn('does not match the verified package',' '.join(summary['issues']))
 
  def test_explicitly_omitted_request_appears_in_comparison(self):
   result,summary,comparison,review,calls=self.run_stage(skip=['pyside6'])

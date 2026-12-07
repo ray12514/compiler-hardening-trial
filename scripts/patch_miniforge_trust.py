@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""CSE Miniforge certificate maintenance, revision 41 (2026-11-05).
+"""CSE Miniforge certificate maintenance, revision 47 (2026-12-07).
 
-Python 3.8+, standard library. Run as a maintenance account, not root.
+Python 3.8+, standard library for maintenance. YAML comparison reuses an existing
+ruamel.yaml/PyYAML parser, locally or in the selected Miniforge. Run maintenance
+as a maintenance account, not root.
   python3 patch_miniforge_trust.py --base-guide          # ordered team rollout guide
   python3 patch_miniforge_trust.py --promote               # auto-prepare/review the loaded base
   python3 patch_miniforge_trust.py --promote --apply       # apply its saved review
@@ -11,6 +13,9 @@ Python 3.8+, standard library. Run as a maintenance account, not root.
   python3 patch_miniforge_trust.py --permissions-only --apply # groups/modes only
   python3 patch_miniforge_trust.py --trust-only --merge-system-ca --apply # filtered OS CA merge
   python3 patch_miniforge_trust.py --export-changes /path/to/run --changes-output /new/user-notes
+  python3 patch_miniforge_trust.py /current/base --compare-spec /saved/original-environment.yml
+  python3 patch_miniforge_trust.py /current/base --compare-baseline /saved/source-packages.json
+  python3 patch_miniforge_trust.py --compare-baseline /saved/before.json --current-inventory /saved/after.json
   python3 patch_miniforge_trust.py                       # preview loaded install
   python3 patch_miniforge_trust.py --check-permissions   # read-only, all known blockers
   python3 patch_miniforge_trust.py /path/to/miniforge     # explicit install
@@ -71,9 +76,9 @@ and skipped-paths.json list full paths, owners, groups, stages and reasons.
 Default output is concise; --verbose shows path details. Full details are logged.
 Final summaries repeat retained package requests, removals, permission counts and failure reasons.
 Per-owner skip reports are private review aids. A skip is not protection.
---stage NEW_PRIVATE_DIR builds a private review candidate. Previously maintained
-bases meeting security minimums keep installed versions/builds and add matched
-curl/missing dependencies; first rollouts solve a fresh compatible candidate.
+--stage NEW_PRIVATE_DIR builds a private review candidate. Every refresh requests
+all installed Conda package names, including packages previously installed only
+as dependencies. Versions/builds are solved compatibly, even on maintained bases.
 Each uses its own cache/trust files and writes version/build comparisons.
 The source base stays read only, including its caches and permissions. No shared
 maintenance access or cse membership is required for staging. --stage-skip NAME
@@ -92,15 +97,16 @@ The existing Miniforge distribution/prefix is kept. No installer is downloaded,
 replaced or rerun. Apply uses the installed libmamba solver with entry-point
 plugin discovery disabled and only its solver hook explicitly enabled. PyPI
 integration plugins are not enabled. A missing/broken solver fails before updates.
-For an initial refresh, base Conda, Python, solver packages, NumPy, Jupyter, Boost
+For a full refresh, base Conda, Python, solver packages, NumPy, Jupyter, Boost
 and other installed base applications update compatibly in ONE transaction.
 Retained requests come from
-explicit history and the installed dependency graph, not a mandatory request for
-every old dependency. The solve uses --update-all --prune, security minimums and
+the installed package inventory; history is retained as supporting evidence.
+The solve uses --update-all --prune, security minimums and
 approved channel priority, without historical per-package source locks. All base
 package pins are ignored with --no-pin, including prefix pin files and
-pinned_packages settings. Python and applications can update together; unused
-dependencies may leave. Stored pin/configuration files and the Miniforge/module/
+pinned_packages settings. Python and applications can update together; installed
+package names remain required unless explicitly omitted or replaced by a
+documented migration. Conflicts stop for review. Stored pin/configuration files and the Miniforge/module/
 Spack release selection are retained. Non-base prefixes keep their pin policy.
 Base preflight defers packages whose installed paths cannot be replaced with the
 current access. Those packages receive temporary exact version/build holds and
@@ -234,30 +240,38 @@ import tempfile
 import threading
 import time
 import traceback
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 MINIMUM = {'ca-certificates':'2026.10.19', 'certifi':'2026.10.19',
            'pip':'26.2.2', 'uv':'0.13.4', 'sigstore':'4.5.1'}
 CONDA_MINIMUM = '26.9.4'
-SCRIPT_REVISION = 41
-BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 41)
+# First CPython releases with the eMudhra intermediate-key block (CVE-2026-115557).
+BASE_PYTHON_MINIMUMS = {'3.12': '3.12.16', '3.14': '3.14.10'}
+DEFAULT_BASE_PYTHON = '3.12'
+SCRIPT_REVISION = 47
+BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 47)
 
 Use the updated standalone script. Load the intended site/compiler and Miniforge
 module. Run as the maintenance account (cse group), never root. No old stage path,
 Miniforge replacement or preliminary package update is needed.
 
 1. Review/approve:
-   python3 patch_miniforge_trust.py --promote
+   python3 patch_miniforge_trust.py --promote --python 3.12
+   Use --python 3.14 to stay on 3.14 or move back from 3.15.
+   Keep Python 3.15 out of this rollout. The approved choices are 3.12 and 3.14.
    The script discovers the loaded base, chooses a NEW private directory and
-   automatically prepares the needed plan/checks. An already updated base keeps
-   installed versions/builds and adds missing matched curl/dependencies without
-   rebuilding base or retrieving an old stage. Initial/security refresh staging
-   runs automatically when needed. Review changes and require Review READY.
+   automatically stages a full compatible refresh, including installed packages
+   that were previously dependencies. It does this on every review, even after
+   an earlier rollout. Python 3.12 is the default. The eMudhra fix requires
+   3.12.16+ within 3.12 or 3.14.10+ within 3.14 (CVE-2026-115557). Conda selects
+   a compatible stable patch and dependent builds. Review changes and require
+   Review READY. Missing packages may be explicitly requested with, for example,
+   --promote --add-package mpi4py; that addition is saved in the review.
 
 2. Apply that saved review:
    python3 patch_miniforge_trust.py --promote --apply
    The review is found automatically for this host/installation. Apply uses the
-   reviewed packages, includes the filtered OS-to-native-PEM merge and normalizes
+   saved Python choice and exact reviewed packages, includes the filtered OS-to-native-PEM merge and normalizes
    eligible base/link permissions. RHEL/SUSE paths are detected; known incident
    certificates and public keys are filtered before writing. OS files stay read
    only. Read final status and owner/access skips. No extra trust/permission step.
@@ -266,8 +280,27 @@ Reviews default to ~/.cse-trust-reviews/, separated by host and base. Every new
 review/apply has a unique directory; existing records remain. Optional --log-dir
 PATH chooses a location; an existing name gets a new suffixed sibling. If base/CA
 sources change after review, repeat step 1 then step 2. A failed/new review never
-silently falls back to an older review. Apply does not redo a saved maintenance
-solve or silently select newer package versions.
+silently falls back to an older review. Apply verifies the exact saved candidate;
+new versions require another review. --repair-curl remains a focused repair.
+
+Find saved before/after inventories without knowing old paths:
+   python3 patch_miniforge_trust.py --find-records mpi4py
+This reads ~/.cse-trust-reviews/ and ~/.cse-trust-logs/ for the current account.
+Use --log-dir PATH to search another saved location. These records contain
+package identities and metadata, not a complete backup of the old software.
+
+Compare the original YAML/text installation request against the loaded base:
+   python3 patch_miniforge_trust.py --compare-spec /saved/original-environment.yml
+Every package named in that original request is treated as required. No original
+installed inventory or separate required-name file is needed. Missing requests
+and version/build changes are reported; dependencies can differ.
+
+Optionally compare an original inventory against the loaded base without changes:
+   python3 patch_miniforge_trust.py --compare-baseline /saved/source-packages.json
+Optional --required-packages FILE declares the required application names.
+Use --current-inventory FILE to compare two saved inventories, and
+--comparison-output NEW_DIR to save a private JSON/CSV/Markdown report.
+Inventory-only inputs cannot establish which packages were explicitly requested.
 
 Use the usual maintenance window/recovery arrangements; stop concurrent base
 jobs/updates before apply. Repeat for each distinct GCC/Intel installation.
@@ -1012,39 +1045,15 @@ def history_roots(prefix, meta):
 
 
 def base_package_intent(meta, prefix=None, config=None, ignore_pins=False, held=()):
-    """Preserve explicit requests and every source component of the dependency graph.
+    """Retain every installed Conda package name while allowing compatible updates.
 
-    Keeping source components covers every installed package initially, including
-    isolated packages and cycles. New dependencies are then chosen by the solver.
-    Full explicit installer/maintenance snapshots are not application intent.
+    A dependency may also be an application users rely on (for example mpi4py).
+    Graph position and incomplete install history cannot establish that removing
+    it is acceptable. Only explicit omissions and documented migrations release
+    names from the refresh request; the solver selects compatible versions/builds.
     """
     names=set(meta)
-    graph={n:{spec_name(d) for d in r.get('depends',())} & names for n,r in meta.items()}
-    reverse={n:set() for n in graph}
-    for n,deps in graph.items():
-        for dep in deps:reverse[dep].add(n)
-    visited=set();order=[]
-    for start in sorted(graph):
-        stack=[(start,False)]
-        while stack:
-            n,done=stack.pop()
-            if done:order.append(n);continue
-            if n in visited:continue
-            visited.add(n);stack.append((n,True))
-            stack.extend((dep,False) for dep in sorted(graph[n]) if dep not in visited)
-    components=[];component={}
-    for start in reversed(order):
-        if start in component:continue
-        members=set();stack=[start]
-        while stack:
-            n=stack.pop()
-            if n in component:continue
-            component[n]=len(components);members.add(n);stack.extend(reverse[n])
-        components.append(members)
-    sources=set(range(len(components)))
-    for n,deps in graph.items():
-        sources-={component[d] for d in deps if component[n]!=component[d]}
-    roots=set().union(*(components[i] for i in sources)) if sources else set()
+    roots=set(names)
     explicit=history_roots(prefix,meta) if prefix is not None else set()
     pins=list((config or {}).get('pinned_packages') or [])
     pinfile=prefix/'conda-meta/pinned' if prefix is not None else None
@@ -1181,9 +1190,41 @@ def permission_holds(prefix, meta, issues=None, include_directories=False):
     return holds
 
 
+def base_python_spec(series=DEFAULT_BASE_PYTHON):
+    major, minor = map(int, series.split('.'))
+    return 'python>=%s,<%d.%d.0a0' % (BASE_PYTHON_MINIMUMS[series], major, minor + 1)
+
+
+def base_package_spec(name, conda_minimum, python_series=DEFAULT_BASE_PYTHON):
+    if name == 'python':
+        return base_python_spec(python_series)
+    if name == 'conda':
+        return 'conda>=' + conda_minimum
+    if name in MINIMUM:
+        return name + '>=' + MINIMUM[name]
+    return name
+
+
+def verify_base_python(packages, runtime=None, *, series=DEFAULT_BASE_PYTHON):
+    current = packages.get('python', {}).get('version', '')
+    minimum = BASE_PYTHON_MINIMUMS[series]
+    if not re.fullmatch(re.escape(series) + r'\.\d+', current) or version(current) < version(minimum):
+        raise RuntimeError('Base Python must be a stable %s release at or above %s (CVE-2026-115557); found %s' %
+                           (series, minimum, current or 'no Python package'))
+    if runtime is not None and tuple(runtime) != version(current):
+        raise RuntimeError('Base Python runtime %s does not match the verified package %s' % (runtime, current))
+    return current
+
+
 def permission_hold_specs(meta, specs, holds, conda_minimum=CONDA_MINIMUM):
     """Temporary constraints for this solve, independent of stored site pins."""
     for name,hold in holds.items():
+        if name == 'python':
+            try:
+                verify_base_python({'python': hold})
+            except RuntimeError as exc:
+                raise RuntimeError('Permission-held Python cannot meet the base policy; repair %s (%s). %s' %
+                                   (hold['path'], hold['reason'], exc)) from exc
         minimum=MINIMUM.get(name,conda_minimum if name=='conda' else None)
         if minimum and version(hold['version'])<version(minimum):
             raise RuntimeError('Permission-held package %s=%s cannot meet required >=%s; owner/admin must repair %s (%s)'%(
@@ -1192,7 +1233,11 @@ def permission_hold_specs(meta, specs, holds, conda_minimum=CONDA_MINIMUM):
     output.extend(n+'='+r['version']+'='+r['build'] for n,r in sorted(holds.items()))
     constraint=None
     if 'python' in meta and 'python' not in holds and any(r['python_files'] for r in holds.values()):
-        constraint='python='+'.'.join(meta['python']['version'].split('.')[:2])+'.*'
+        python_holds = [hold for hold in holds.values() if hold['python_files']]
+        if version(meta['python']['version'])[:2] != (3, 12):
+            raise RuntimeError('Base migration to Python 3.12 is blocked by permission-held Python files: ' +
+                               '; '.join(hold['path'] for hold in python_holds))
+        constraint = base_python_spec()
         output=[s for s in output if spec_name(s)!='python']+[constraint]
     return output,constraint
 
@@ -1205,7 +1250,7 @@ def verify_permission_holds(plan, holds):
 def plan_specs(meta, upgrade_conda, broad=False, conda_minimum=CONDA_MINIMUM, roots=None):
     if broad:
         targets=set(base_package_intent(meta)['roots'] if roots is None else roots)|{'curl'}
-        specs=[n+'>='+MINIMUM[n] if n in MINIMUM else ('conda>='+conda_minimum if n=='conda' else n) for n in sorted(targets)]
+        specs=[base_package_spec(n, conda_minimum) for n in sorted(targets)]
         return targets,None,specs
     targets = set(meta) & (set(MINIMUM) | MANAGERS)
     if upgrade_conda and 'conda' in meta: targets.add('conda')
@@ -1798,6 +1843,249 @@ def legacy_failure_details(logtext, prefix):
     detail = diagnostic_text(output,'')
     return {'command':match.group(1)[:500], 'detail':detail,'returncode':None,
             'phase':'legacy log (inferred command; return code not recorded)'}
+
+
+def find_saved_package_records(package='', directory=None, prefix=None):
+    """Locate saved inventories only; never inspect or modify a live prefix."""
+    roots=[Path.home()/'.cse-trust-reviews',Path.home()/'.cse-trust-logs']
+    if directory is not None:roots.append(directory.expanduser())
+    rows=[];issues=[];seen=set()
+    def identity(data):
+        if data is None:return 'not captured'
+        if package not in data:return 'absent'
+        return data[package]['version']+'='+data[package]['build']
+    for root in roots:
+        if not root.exists():continue
+        for current,children,files in os.walk(root,followlinks=False,onerror=lambda exc:issues.append(str(exc))):
+            children[:]=[name for name in children if name not in ('env','envs','environments','pkgs','tmp','user-cache','user-data') and not (Path(current)/name).is_symlink()]
+            path=Path(current).resolve()
+            if path in seen:continue
+            seen.add(path)
+            candidate='source-packages.json' in files or 'candidate-packages.json' in files
+            names=('source-packages.json','candidate-packages.json') if candidate else ('000-before-packages.json','000-after-packages.json')
+            if not any(name in files for name in names):continue
+            try:
+                meta={}
+                summary=path/('stage-summary.json' if candidate else 'summary.json')
+                if summary.is_file():
+                    meta=json.loads(summary.read_text())
+                    if isinstance(meta,list):meta=meta[0] if len(meta)==1 else {}
+                selected=meta.get('source_base' if candidate else 'prefix','not recorded')
+                if not isinstance(selected,str) or not isinstance(meta.get('status','not recorded'),str):raise RuntimeError('Invalid saved prefix/status')
+                if prefix is not None and selected!=str(prefix.expanduser().resolve()):continue
+                inventories=[validate_change_inventory(json.loads((path/name).read_text())) if name in files else None for name in names]
+                rows.append((max((path/name).stat().st_mtime_ns for name in names if name in files),path,names,
+                             inventories,selected,meta.get('status','not recorded'),candidate))
+            except (OSError,ValueError,RuntimeError,TypeError,AttributeError) as exc:
+                issues.append(str(path)+': '+str(exc))
+    print('READ-ONLY SAVED PACKAGE RECORDS'+(' | package: '+package if package else ''))
+    for _,path,names,inventories,selected,status,candidate in sorted(rows,key=lambda row:(row[0],str(row[1]))):
+        print('\n'+str(path)+' | '+('private candidate' if candidate else 'saved transaction records'))
+        print('  Base: '+selected+' | recorded status: '+status)
+        if package:print('  '+package+': '+identity(inventories[0])+' -> '+identity(inventories[1]))
+        else:print('  Package counts: '+' -> '.join(str(len(data)) if data is not None else 'not captured' for data in inventories))
+        for name,data in zip(names,inventories):
+            if data is not None:print('  Inventory: '+str(path/name))
+    if not rows:print('No saved package inventories found in the searched locations.')
+    for issue in issues:print('  Lookup incomplete: '+issue)
+    print('\nThese are saved metadata snapshots, not full software backups. Candidate records do not establish a completed base update.')
+    print('Search another saved location with --log-dir PATH. Run as the account that performed the update; other accounts may have different records.')
+    return 2 if issues else 0
+
+
+def baseline_spec_record(value):
+    """Read a name and optional exact identity; do not evaluate constraints."""
+    if not isinstance(value,str):raise RuntimeError('Expected a Conda package specification string')
+    value=value.rsplit('::',1)[-1].strip()
+    match=re.fullmatch(r'([A-Za-z0-9_][A-Za-z0-9_.-]*)(?:\s*(?:[<>=!~].*|\[.*\]))?',value)
+    if not match:raise RuntimeError('Invalid Conda package specification in baseline/requirements')
+    name=match.group(1).lower();version_value=build=''
+    exact=re.fullmatch(re.escape(match.group(1))+r'={1,2}([^=,\s<>!|*]+)(?:=([^=,\s<>!|*]+))?',value)
+    if exact:version_value=exact.group(1);build=exact.group(2) or ''
+    return name,{'name':name,'version':version_value,'build':build}
+
+
+def load_specification_yaml(text, prefix=None):
+    """Safely parse YAML locally, or with the selected Miniforge's parser."""
+    old_bytecode=sys.dont_write_bytecode;sys.dont_write_bytecode=True
+    try:
+        try:
+            from ruamel.yaml import YAML
+            return YAML(typ='safe',pure=True).load(text)
+        except ImportError:
+            import yaml
+            return yaml.safe_load(text)
+    except ImportError:
+        pass
+    except Exception as exc:
+        mark=getattr(exc,'problem_mark',None)
+        raise RuntimeError('Invalid YAML installation specification'+(' at line '+str(mark.line+1) if mark is not None else '')) from exc
+    finally:sys.dont_write_bytecode=old_bytecode
+    prefix=prefix or find_base(None,safe_environment())
+    program="""import json,sys
+try:
+    from ruamel.yaml import YAML
+    data=YAML(typ='safe',pure=True).load(sys.stdin.read())
+    print(json.dumps(data))
+except Exception:
+    sys.stderr.write('YAML specification could not be parsed safely')
+    sys.exit(2)
+"""
+    result=subprocess.run([str(prefix/'bin/python'),'-I','-B','-c',program],input=text,
+                          env=dict(safe_environment(),PYTHONDONTWRITEBYTECODE='1'),text=True,
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=30)
+    if result.returncode:raise RuntimeError('YAML specification could not be parsed with the selected Miniforge; no packages changed')
+    try:return json.loads(result.stdout)
+    except ValueError as exc:raise RuntimeError('Invalid output from the read-only YAML parser') from exc
+
+
+def load_package_baseline(path, required=False, yaml_prefix=None):
+    """Accept saved inventory JSON, environment JSON, or explicit/text specs.
+
+    The word EXPLICIT describes exact artifacts, not application intent. Only
+    the caller's separate required-package manifest establishes that intent.
+    """
+    path=path.expanduser().resolve(strict=True);raw=path.read_bytes()
+    try:text=raw.decode('utf-8')
+    except UnicodeError as exc:raise RuntimeError('Baseline/requirements must be UTF-8 text') from exc
+    is_yaml=path.suffix.lower() in ('.yml','.yaml')
+    result={};kind='package specifications'
+    def add(name,record):
+        name=name.lower()
+        if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name):raise RuntimeError('Invalid package name in baseline')
+        if name in result:raise RuntimeError('Duplicate package name in baseline/requirements: '+name)
+        if not isinstance(record,dict):raise RuntimeError('Invalid package record for '+name)
+        if str(record.get('channel','')).lower()=='pypi' or record.get('build_string',record.get('build'))=='pypi_0':
+            raise RuntimeError('Pip-only records need a separate audit; supply a Conda-managed inventory')
+        version_value=record.get('version','');build=record.get('build_string',record.get('build',''))
+        if not isinstance(version_value,str) or not isinstance(build,str):raise RuntimeError('Invalid version/build for '+name)
+        depends=record.get('depends',())
+        if not isinstance(depends,(list,tuple)) or not all(isinstance(v,str) for v in depends):raise RuntimeError('Invalid dependencies for '+name)
+        result[name]={'name':name,'version':version_value,'build':build,'depends':list(depends)}
+    try:data=load_specification_yaml(text,yaml_prefix) if is_yaml else json.loads(text)
+    except ValueError:
+        if path.suffix.lower()=='.json':raise RuntimeError('Invalid baseline/requirements JSON: '+str(path))
+        lines=[line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+        if lines and lines[0]=='@EXPLICIT':
+            if required:raise RuntimeError('@EXPLICIT is a full artifact inventory, not a required-application manifest')
+            kind='explicit artifact inventory'
+            for index,line in enumerate(lines[1:],1):
+                filename=unquote(urlsplit(line).path).rsplit('/',1)[-1]
+                suffix=next((s for s in ('.tar.bz2','.conda') if filename.endswith(s)),None)
+                parts=filename[:-len(suffix)].rsplit('-',2) if suffix else []
+                if len(parts)!=3:raise RuntimeError('Invalid explicit package artifact at line '+str(index))
+                add(parts[0],{'version':parts[1],'build':parts[2]})
+        else:
+            for line in lines:
+                line=line.split('#',1)[0].strip()
+                if not line:continue
+                name,record=baseline_spec_record(line);add(name,record)
+    else:
+        if isinstance(data,dict) and isinstance(data.get('dependencies'),list):
+            data=data['dependencies'];kind='environment YAML specifications' if is_yaml else 'environment JSON specifications'
+            if not isinstance(data,list):raise RuntimeError('Environment dependencies must be a list')
+        elif required and isinstance(data,dict) and ('required_packages' in data or 'explicit_requests' in data):
+            data=data.get('required_packages',data.get('explicit_requests'));kind='declared required names'
+        if isinstance(data,list):
+            if not all(isinstance(row,(dict,str)) for row in data):raise RuntimeError('Invalid package list')
+            for row in data:
+                if isinstance(row,str):name,record=baseline_spec_record(row)
+                elif 'pip' in row:raise RuntimeError('Pip sections need a separate audit; supply Conda package specifications only')
+                else:
+                    if required:raise RuntimeError('A full JSON inventory cannot establish required application intent; supply a name/spec list or from-history environment JSON')
+                    name=row.get('name');record=row
+                    if not isinstance(name,str):raise RuntimeError('Package list record lacks a name')
+                add(name,record)
+        elif isinstance(data,dict) and not required:
+            kind='saved package inventory'
+            for name,record in data.items():add(name,record)
+        else:raise RuntimeError('Unsupported baseline/requirements shape; use inventory JSON or a name/spec list')
+    if required and not result:raise RuntimeError('Required-package manifest has no package names')
+    return result,{'format':kind,'sha256':hashlib.sha256(raw).hexdigest()}
+
+
+def compare_package_baseline(args):
+    """Compare snapshots and declared intent; never solve or install packages."""
+    specification=getattr(args,'compare_spec',None)
+    prefix=args.miniforge.expanduser().resolve() if args.miniforge else None
+    before,baseline_info=load_package_baseline(specification or args.compare_baseline,required=bool(specification),yaml_prefix=prefix)
+    if not before:raise RuntimeError('Baseline has no package records')
+    required=set(before) if specification else None;required_info=baseline_info if specification else None
+    if args.required_packages:
+        declared,required_info=load_package_baseline(args.required_packages,required=True,yaml_prefix=prefix);required=set(declared)
+    if args.current_inventory:after,current_info=load_package_baseline(args.current_inventory)
+    else:
+        prefix=prefix or find_base(None,safe_environment())
+        if not (prefix/'conda-meta').is_dir():raise RuntimeError('Current prefix has no conda-meta directory: '+str(prefix))
+        after=records(prefix)
+        # Normalize and validate live records exactly as saved JSON records.
+        for name,record in after.items():
+            if not isinstance(record.get('version'),str) or not isinstance(record.get('build'),str):raise RuntimeError('Invalid current package record: '+name)
+        current_info={'format':'current Conda prefix records','sha256':hashlib.sha256(json.dumps(after,sort_keys=True).encode()).hexdigest()}
+    required_by={name:[] for name in before}
+    for parent,record in before.items():
+        for dependency in record.get('depends',()):
+            name=spec_name(dependency).lower()
+            if name in required_by:required_by[name].append(parent)
+    rows=[]
+    for name in sorted(set(before)|set(after)|set(required or ())):
+        old=before.get(name);new=after.get(name)
+        role='unknown' if required is None else 'required' if name in required else 'not-required-by-manifest'
+        if new is None:status='missing-unclassified' if required is None else 'missing-required' if name in required else 'missing-not-required'
+        elif old is None:status='not-listed' if specification else 'added'
+        elif old.get('version') and old['version']!=new.get('version'):status='changed-version'
+        elif old.get('build') and old['build']!=new.get('build'):status='changed-build'
+        else:status='unchanged' if old.get('version') and old.get('build') else 'present'
+        rows.append({'package':name,'role':role,'status':status,'before_version':(old or {}).get('version',''),
+                     'before_build':(old or {}).get('build',''),'current_version':(new or {}).get('version',''),
+                     'current_build':(new or {}).get('build',''),'required_by':sorted(set(required_by.get(name,()))),
+                     'availability':'not-tested'})
+    missing_required=[row['package'] for row in rows if row['status']=='missing-required']
+    remedy=['python3','patch_miniforge_trust.py','--promote']
+    for name in missing_required:remedy.extend(['--add-package',name])
+    report={'schema':'cse-miniforge-baseline-comparison-v1','captured_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            'source_kind':'installation-specification' if specification else 'inventory',
+            'baseline':baseline_info,'current':current_info,'required_manifest':required_info,
+            'counts':{s:sum(row['status']==s for row in rows) for s in sorted({row['status'] for row in rows})},
+            'packages':rows,'missing_required_requests':missing_required,
+            'review_command':shlex.join(remedy) if missing_required else None,'notes':[
+                'Presence and identity comparison only; version constraints, channel equivalence, imports and MPI compatibility are not evaluated.',
+                'Missing from the current inventory does not establish package unavailability.',
+                'A dependency can also be an explicitly required application; graph position does not establish intent.',
+                'Packages not required by a supplied manifest remain visible; that label does not prove they are dependencies.',
+                'No package search, solve, installation or live-prefix write was performed. Pip-only packages need a separate audit.']}
+    if specification:report['notes'].insert(0,'The original file defines requested packages, not an installed inventory. Baseline version/build fields are exact requested identities where supplied; other current packages are not-listed, not proven newly added.')
+    lines=['# Conda package specification comparison' if specification else '# Conda baseline comparison','',
+           'Scope: original installation request versus current Conda inventory.' if specification else 'Scope: saved baseline versus current Conda inventory.',
+           'Required names: '+('not supplied; missing baseline names require review' if required is None else str(len(required))),
+           '',*report['notes'],'',
+           '| Package | Role | '+('Requested' if specification else 'Baseline')+' | Current | Status |','| --- | --- | --- | --- | --- |']
+    for row in rows:
+        old='='.join(v for v in (row['before_version'],row['before_build']) if v) or 'identity unspecified'
+        new='='.join(v for v in (row['current_version'],row['current_build']) if v) or 'absent'
+        lines.append('| '+' | '.join(str(v).replace('|','\\|').replace('\n',' ') for v in (row['package'],row['role'],old,new,row['status']))+' |')
+    if missing_required:lines+=['','To request missing required names in a new candidate after loading the intended base:','','```bash',report['review_command'],'```','','This prepares a candidate for review. It does not apply it or prove MPI runtime compatibility.']
+    if args.comparison_output:
+        requested=args.comparison_output.expanduser()
+        if requested.exists() or requested.is_symlink():raise RuntimeError('Choose a new comparison report directory; existing reports are not overwritten')
+        destination=requested.resolve()
+        if (prefix is not None and (destination==prefix or prefix in destination.parents)) or any((p/'conda-meta').is_dir() for p in destination.parents):
+            raise RuntimeError('Comparison reports must stay outside Conda environments')
+        destination.mkdir(mode=0o700,parents=True,exist_ok=False)
+        (destination/'comparison.json').write_text(json.dumps(report,indent=2)+'\n')
+        fields=['package','role','status','before_version','before_build','current_version','current_build','availability']
+        with (destination/'comparison.csv').open('w',newline='') as stream:
+            writer=csv.DictWriter(stream,fieldnames=fields,extrasaction='ignore');writer.writeheader();writer.writerows(rows)
+        (destination/'README.md').write_text('\n'.join(lines)+'\n')
+        for name in ('comparison.json','comparison.csv','README.md'):(destination/name).chmod(0o600)
+        print('Comparison report: '+str(destination/'README.md'))
+    print('READ-ONLY CONDA INSTALLATION-SPEC COMPARISON' if specification else 'READ-ONLY CONDA BASELINE COMPARISON')
+    print('Counts: '+', '.join('%s=%d'%item for item in report['counts'].items()))
+    for row in rows:
+        if row['status'].startswith('missing') or args.verbose:print('  '+row['package']+' | '+row['role']+' | '+row['status'])
+    for note in report['notes']:print(note)
+    if missing_required:print('New candidate review for missing required names (load the intended base first): '+report['review_command'])
+    return 1 if any(row['status'] in ('missing-required','missing-unclassified') for row in rows) else 0
 
 
 def report_directory(directory):
@@ -2529,7 +2817,7 @@ def validate_reviewed_packages(packages):
             raise RuntimeError('Reviewed package has an excluded or unidentified source: '+name)
 
 
-def load_promotion(directory, base, holds=None):
+def load_promotion(directory, base, holds=None, python_series=None):
     root=directory.expanduser().resolve(strict=True)
     if base==root or base in root.parents or root in base.parents:
         raise RuntimeError('Reviewed stage must be outside the live base')
@@ -2540,6 +2828,12 @@ def load_promotion(directory, base, holds=None):
         raise RuntimeError('This stage belongs to '+summary['source_base']+', not '+str(base)+'. Load the correct site environment/Miniforge, or stage this system separately.')
     packages=json.loads((root/'candidate-packages.json').read_text())
     validate_reviewed_packages(packages)
+    reviewed_series = summary.get('python_series', DEFAULT_BASE_PYTHON)
+    if reviewed_series not in BASE_PYTHON_MINIMUMS:
+        raise RuntimeError('Unsupported Python series in the stage; prepare a new review')
+    if python_series and reviewed_series != python_series:
+        raise RuntimeError('Python choice differs from the saved stage; prepare a new review')
+    verify_base_python(packages, series=reviewed_series)
     plan=json.loads((root/'candidate-plan.json').read_text())
     check_plan(plan,None,set(packages))
     expected={r['name']:(r['version'],r.get('build_string') or r.get('build')) for r in plan.get('actions',{}).get('LINK',[])}
@@ -2552,6 +2846,10 @@ def load_promotion(directory, base, holds=None):
         if differences:raise RuntimeError('Staged candidate changed after review: '+', '.join(differences))
     before=records(base)
     repeat=installed_promotion(before,packages)
+    if not repeat:
+        retained=set(base_package_intent(before,ignore_pins=True)['roots'])-set(summary.get('omitted_requests',()))
+        missing=retained-set(packages)
+        if missing:raise RuntimeError('Reviewed candidate omits installed packages without an explicit omission or documented replacement: '+', '.join(sorted(missing))+'; prepare a new stage and review')
     if not repeat and stage_source_state(base)!=summary['source_state_after']:
         raise RuntimeError('Base package/control metadata changed since staging; stage and review this system again')
     if not repeat and not {'curl','libcurl'}<=set(packages):
@@ -2566,7 +2864,7 @@ def load_promotion(directory, base, holds=None):
     identity={n:{key:r.get(key) for key in ('version','build','subdir','sha256','md5')} for n,r in sorted(packages.items())}
     digest=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()
     return {'root':root,'summary':summary,'packages':packages,'identity':identity,'manifest_sha256':digest,
-            'security_verification':verification,'target':target,'repeat':repeat}
+            'security_verification':verification,'target':target,'repeat':repeat,'python_series':reviewed_series}
 
 
 def installed_promotion(current, reviewed):
@@ -2620,16 +2918,17 @@ def stage_source_state(base, meta=None):
     return {'packages':hashlib.sha256(json.dumps(meta,sort_keys=True).encode()).hexdigest(),'controls':controls}
 
 
-def stage_requests(meta, intent, skipped, conda_minimum):
+def stage_requests(meta, intent, skipped, conda_minimum, added=(), python_series=DEFAULT_BASE_PYTHON):
     protected=set(MINIMUM)|{'conda','python','conda-libmamba-solver','curl'}
     unknown=set(skipped)-set(meta)-set(intent['roots'])
     if unknown-protected:raise RuntimeError('Unknown --stage-skip package(s): '+', '.join(sorted(unknown-protected)))
     if set(skipped)&protected:raise RuntimeError('Cannot omit required Conda/Python/security packages: '+', '.join(sorted(set(skipped)&protected)))
     omitted=set(skipped)
+    if omitted & set(added):raise RuntimeError('Cannot both add and omit packages: '+', '.join(sorted(omitted & set(added))))
     for migration in intent['replacements']:
         if migration['name'] in omitted:omitted.update(migration['replacements'])
-    roots=(set(intent['roots'])|{'conda','python','conda-libmamba-solver','curl'})-omitted
-    specs=[n+'>='+MINIMUM[n] if n in MINIMUM else ('conda>='+conda_minimum if n=='conda' else n) for n in sorted(roots)]
+    roots=(set(intent['roots'])|set(added)|{'conda','python','conda-libmamba-solver','curl'})-omitted
+    specs=[base_package_spec(n, conda_minimum, python_series) for n in sorted(roots)]
     return roots,specs,omitted
 
 
@@ -2775,6 +3074,7 @@ def write_stage_report(root, summary, before, after):
            'This comparison covers Conda-managed packages. Pip-installed applications are not automatically recreated.',
            'Source package/control metadata unchanged: '+str(summary.get('source_metadata_unchanged','not checked'))+'.','',
            'Package policy: '+summary.get('package_policy','fresh compatible application solve')+'.','',
+           'Base Python request: `'+summary.get('python_request', base_python_spec())+'`.','',
            'Counts: '+', '.join('%s=%d'%item for item in summary['comparison_counts'].items()),'',
            'Version changes show the actual before/after values; they do not assert that every change is an upgrade.',
            'Not-selected dependencies are not findings of deprecation or unavailability.','']
@@ -2821,6 +3121,8 @@ def report_stage_existing(root, verbose=False):
 
 def stage_base(args, base, env):
     """Build a fresh private candidate. Never update, clone or configure the source."""
+    python_series = getattr(args, 'python_series', None) or DEFAULT_BASE_PYTHON
+    python_request = base_python_spec(python_series)
     destination=args.stage.expanduser()
     if destination.exists() or destination.is_symlink():raise RuntimeError('Stage directory must be new; retain old candidates for comparison: '+str(destination))
     root=destination.resolve()
@@ -2838,7 +3140,8 @@ def stage_base(args, base, env):
     candidate=root/'env';before={};after={};source=None;source_digest=None;baseline=None
     summary={'script_revision':SCRIPT_REVISION,'source_base':str(base),'candidate_prefix':str(candidate),
              'started_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),
-             'status':'preparing','phase':'prepare private stage','issues':[],'promotion_performed':False,'commands':[]}
+             'status':'preparing','phase':'prepare private stage','issues':[],'promotion_performed':False,'commands':[],
+             'python_series':python_series,'python_request':python_request}
     env=dict(env,CONDA_PKGS_DIRS=str(root/'pkgs'),CONDA_ENVS_PATH=str(root/'environments'),
              CONDA_REGISTER_ENVS='false',CONDA_SHORTCUTS='false',PYTHONDONTWRITEBYTECODE='1',
              CONDA_NUMBER_CHANNEL_NOTICES='0',CONDA_REPORT_ERRORS='false',CONDA_AUTO_UPDATE_CONDA='false',
@@ -2916,27 +3219,18 @@ def stage_base(args, base, env):
         (root/'source-python-audit.json').write_text(json.dumps(source_audit,indent=2))
         summary['non_conda_tools']={n:r for n,r in source_audit.get('packages',{}).items() if n not in before}
         summary['conda_update']=conda_update_status(before)
-        maintenance=completed_base(base,before)
-        summary['package_policy']='preserve installed versions/builds; add matched curl and missing dependencies' if maintenance else 'fresh compatible application solve'
+        summary['package_policy']='refresh all installed Conda package names; compatible versions/builds; explicit omissions and documented replacements only'
         search_origins=dict(origins)
         if args.offline:
             mirrors=[url for url in urls if url.startswith('file://')]
             if not mirrors:raise RuntimeError('A fresh offline stage needs an approved --channel file:///mirror containing Conda and the requested packages; the source cache is not reused')
             search_origins['conda']=mirrors[0]
-        if maintenance:
-            if args.stage_skip:raise RuntimeError('Completed base maintenance keeps all installed packages; application omissions need a separately reviewed refresh')
-            target=before['conda']['version'];requested=set(before)|{'curl','libcurl'};omitted=set()
-            specs=[name+'='+record['version']+'='+record['build'] for name,record in sorted(before.items())]
-            missing={'curl','libcurl'}-set(before)
-            for name in sorted(missing):
-                partner=before.get('libcurl' if name=='curl' else 'curl')
-                specs.append(name+'='+partner['version'] if partner else name)
-            summary['conda_update'].update(target=target,policy='Keep installed Conda; no new version search')
-        else:
-            target=select_conda_target(base,before,search_origins,config,args.offline,
-                lambda command:run(command[1:],'find newest stable Conda'),root,summary,say,candidate_prefix=candidate)
-            requested,specs,omitted=stage_requests(before,intent,args.stage_skip,target)
-        summary.update(requested_roots=sorted(requested),omitted_requests=sorted(omitted))
+        target=select_conda_target(base,before,search_origins,config,args.offline,
+            lambda command:run(command[1:],'find newest stable Conda'),root,summary,say,candidate_prefix=candidate)
+        additions=getattr(args,'add_package',())
+        requested,specs,omitted=stage_requests(before,intent,args.stage_skip,target,added=additions,python_series=python_series)
+        say('Base Python request: ' + python_request)
+        summary.update(requested_roots=sorted(requested),omitted_requests=sorted(omitted),added_requests=sorted(set(additions)))
         (root/'candidate-requests.txt').write_text('\n'.join(specs)+'\n')
         (root/'source-explicit.txt').write_text(run(['list','-p',str(base),'--explicit'],'record source package URLs',raw=True))
         common=['create','-p',str(candidate),'--solver','libmamba','--json','--no-pin','--no-default-packages','--no-shortcuts']+channel_args
@@ -2948,15 +3242,14 @@ def stage_base(args, base, env):
         check_plan(plan,None,requested)
         final,exact=exact_plan_specs({},plan,{},args.channel,package_config)
         verify_retained(final,requested)
-        verify_minimums(before,{n:{'version':v} for n,(v,b) in final.items()},True,target)
+        planned = {name: {'version': identity[0]} for name, identity in final.items()}
+        verify_base_python(planned, series=python_series)
+        verify_minimums(before,planned,True,target)
         summary['status']='installing'
         run(common+exact+['--yes'],'install exact candidate plan')
         summary['status']='verifying';after=records(candidate)
         (root/'candidate-packages.json').write_text(json.dumps(after,indent=2))
         verify_installed_plan(final,after)
-        if maintenance:
-            differences=promotion_differences({name:after[name] for name in before if name in after},before)
-            if differences:raise RuntimeError('Maintenance candidate changed installed versions/builds/checksums: '+', '.join(differences))
         summary['security_verification']=verify_minimums(before,after,True,target)
         summary['certificate_status']=rollout_trust(args,candidate,root/'native-trust',source)
         summary['curl_runtime']=run(['<local curl probe>'],'verify candidate curl executable and loaded libcurl',runtime=candidate,program=CURL_PROBE)
@@ -2964,6 +3257,7 @@ def stage_base(args, base, env):
             raise RuntimeError('Candidate Conda/solver startup did not pass')
         audit=run(['<local Python audit>'],'verify candidate runtime packages and bundles',runtime=candidate,program=AUDIT)
         (root/'candidate-python-audit.json').write_text(json.dumps(audit,indent=2))
+        summary['verified_python'] = verify_base_python(after, audit.get('python', ()), series=python_series)
         for name,current in audit.get('packages',{}).items():
             if name in MINIMUM and version(current)<version(MINIMUM[name]):raise RuntimeError('Candidate runtime package below minimum: '+name)
         for label,path in audit.get('bundles',{}).items():
@@ -3646,7 +3940,9 @@ def report_automatic_review(directory):
         changes=review['plan'].get('actions',{}).get('LINK',())
         for record in changes:print('  '+record['name']+' -> '+record['version']+'='+str(record.get('build_string') or record.get('build')))
         if not changes:print('  No package changes; native trust and permissions remain included in apply.')
-    if review.get('kind')=='stage':print('Private candidate: '+review['stage'])
+    if review.get('kind')=='stage':
+        print('Base Python series: '+review['options'].get('python_series', DEFAULT_BASE_PYTHON))
+        print('Private candidate: '+review['stage'])
     if review.get('issue'):print('Issue: '+review['issue'])
     print('Saved preparation only; this does not establish that apply completed. No changes or network requests made.')
     return 0 if review['status']=='ready' else 2
@@ -3672,6 +3968,8 @@ def new_review_directory(base, parent, requested=None, prefix='review-'):
 
 def approval_options(args):
     return {'offline':args.offline,'channel':args.channel,
+            'add_package':sorted(set(getattr(args,'add_package',()))),
+            'python_series':args.python_series,
             'ca_bundle':str(args.ca_bundle.expanduser().resolve()) if args.ca_bundle else None,
             'extra_ca':[str(p.expanduser().resolve()) for p in args.extra_ca],
             'chains_dir':str(args.chains_dir.expanduser().resolve()) if args.chains_dir else None}
@@ -3682,6 +3980,8 @@ def restore_approval_options(args, saved):
     for key,value in current.items():
         if value and value!=saved.get(key):raise RuntimeError('Options differ from the saved review; run --promote again')
     args.offline=saved['offline'];args.channel=list(saved['channel'])
+    args.add_package=list(saved.get('add_package',()))
+    args.python_series=saved.get('python_series', DEFAULT_BASE_PYTHON)
     args.ca_bundle=Path(saved['ca_bundle']) if saved['ca_bundle'] else None
     args.extra_ca=[Path(p) for p in saved['extra_ca']]
     args.chains_dir=Path(saved['chains_dir']) if saved['chains_dir'] else None
@@ -3759,37 +4059,20 @@ def automatic_promotion(args):
                 return result
             root=new_review_directory(base,parent,args.log_dir)
             private_write(pointer,json.dumps({'directory':str(root),'status':'preparing'},indent=2))
+            args.python_series = args.python_series or DEFAULT_BASE_PYTHON
             review={'script_revision':SCRIPT_REVISION,'base':str(base),'options':approval_options(args),'status':'preparing'}
             result=2
             try:
-                before=records(base);snapshot=approval_snapshot(base,args)
-                required={'conda','python','conda-libmamba-solver','pip','certifi','ca-certificates'}
-                current=required<=set(before)
-                try:verify_minimums(before,before,True)
-                except RuntimeError:current=False
+                snapshot=approval_snapshot(base,args)
                 print('Loaded Miniforge: '+str(base)+'\nNew private review: '+str(root),flush=True)
-                if current:
-                    print('Already updated base: preserve installed packages; no old stage needed.',flush=True)
-                    validate_reviewed_packages(before)
-                    audit=permission_audit(base,root/'preflight')
-                    if audit['summary']['promotion_blocking_path_count']:raise RuntimeError('Required permission blockers found; see this review\'s preflight report')
-                    identity={n:{k:r.get(k) for k in ('version','build','subdir','sha256','md5')} for n,r in sorted(before.items())}
-                    promotion={'packages':before,'manifest_sha256':hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()}
-                    run_args=argparse.Namespace(**vars(args));run_args.log_dir=root/'preview'
-                    result=repair_curl(run_args,base,env,promotion=dict(promotion,root=root))
-                    if result:raise RuntimeError('Review preview failed; inspect '+str(run_args.log_dir))
-                    plan=json.loads((run_args.log_dir/'000-plan.json').read_text())
-                    packages=reviewed_plan_packages(before,plan)
-                    review.update(kind='maintenance',promotion=promotion,plan=plan,packages=packages)
-                else:
-                    print('Initial/security refresh: staging and promotion preview run automatically.',flush=True)
-                    stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.stage_skip=[];stage_args.log_dir=None
-                    result=stage_base(stage_args,base,env)
-                    if result:raise RuntimeError('Automatic private staging failed; inspect '+str(stage_args.stage))
-                    result=main(promotion_arguments(base,stage_args.stage,root/'preview',args))
-                    if result:raise RuntimeError('Automatic promotion preview failed; inspect '+str(root/'preview'))
-                    stage_files={name:hashlib.sha256((stage_args.stage/name).read_bytes()).hexdigest() for name in ('candidate-packages.json','candidate-plan.json','stage-summary.json')}
-                    review.update(kind='stage',stage=str(stage_args.stage),stage_files_sha256=stage_files)
+                print('Full package refresh: staging and promotion preview run automatically; no old stage needed.',flush=True)
+                stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.stage_skip=[];stage_args.log_dir=None
+                result=stage_base(stage_args,base,env)
+                if result:raise RuntimeError('Automatic private staging failed; inspect '+str(stage_args.stage))
+                result=main(promotion_arguments(base,stage_args.stage,root/'preview',args))
+                if result:raise RuntimeError('Automatic promotion preview failed; inspect '+str(root/'preview'))
+                stage_files={name:hashlib.sha256((stage_args.stage/name).read_bytes()).hexdigest() for name in ('candidate-packages.json','candidate-plan.json','stage-summary.json')}
+                review.update(kind='stage',stage=str(stage_args.stage),stage_files_sha256=stage_files)
                 if approval_snapshot(base,args)!=snapshot:raise RuntimeError('Installation or CA sources changed during review; run --promote again')
                 review.update(status='ready',source_snapshot=snapshot)
                 result=0
@@ -3806,7 +4089,7 @@ def automatic_promotion(args):
 
 
 def promotion_arguments(base, stage, directory, args, apply=False):
-    values=[str(base),'--promote',str(stage),'--log-dir',str(directory)]
+    values=[str(base),'--promote',str(stage),'--log-dir',str(directory),'--python',args.python_series]
     if apply:values.append('--apply')
     if args.offline:values.append('--offline')
     if args.verbose:values.append('--verbose')
@@ -3822,6 +4105,12 @@ def main(argv=None):
     ap.add_argument('--base-guide',action='version',version=BASE_ROLLOUT_GUIDE,help='Print the ordered base-only team rollout guide and exit; no access or network checks')
     ap.add_argument('--export-changes',type=Path,metavar='SAVED_RUN_DIR',help='Export user-facing package changes from saved run/stage records only; no installed software or network access')
     ap.add_argument('--changes-output',type=Path,metavar='NEW_DIR',help='New destination for --export-changes; default SAVED_RUN_DIR/user-changes')
+    ap.add_argument('--find-records',nargs='?',const='',metavar='PACKAGE',help='Read-only lookup of saved before/after inventories in private review/log directories; optionally show a package version in each snapshot')
+    ap.add_argument('--compare-baseline',type=Path,metavar='SAVED_FILE',help='Read-only comparison of an original package inventory against the current prefix or --current-inventory')
+    ap.add_argument('--compare-spec',type=Path,metavar='ORIGINAL_YAML_OR_TEXT',help='Read-only comparison of the original Conda YAML/text installation request against current packages; listed names are required; no historical inventory needed')
+    ap.add_argument('--current-inventory',type=Path,metavar='SAVED_FILE',help='With package comparison, read current packages from saved inventory instead of a live prefix')
+    ap.add_argument('--required-packages',type=Path,metavar='REQUESTS_FILE',help='With --compare-baseline, declare required package names using a text/spec list or from-history environment JSON')
+    ap.add_argument('--comparison-output',type=Path,metavar='NEW_DIR',help='With package comparison, write private JSON/CSV/Markdown reports into a new directory')
     ap.add_argument('miniforge', nargs='?', type=Path)
     ap.add_argument('--apply', action='store_true')
     ap.add_argument('--repair-curl',action='store_true',help='Target only the base curl executable, matched libcurl and necessary dependencies; default dry-run, add --apply to repair')
@@ -3830,7 +4119,10 @@ def main(argv=None):
     ap.add_argument('--permissions-only',action='store_true',help='Preview group/mode repair across the entire Miniforge tree, including old envs and caches; add --apply. Owner UIDs and file contents preserved')
     ap.add_argument('--verify-user',type=Path,metavar='NEW_HOME_DIR',help='Post-install online user checks in a new private home directory; no base updates or cse membership needed')
     ap.add_argument('--stage',type=Path,metavar='NEW_PRIVATE_DIR',help='Solve and install a fresh private base candidate with comparison reports; source base stays read only; no --apply needed')
+    ap.add_argument('--python',dest='python_series',choices=tuple(BASE_PYTHON_MINIMUMS),
+                    help='Base Python series for --stage or --promote. This rollout excludes Python 3.15 and newer. New reviews default to 3.12. Apply uses the saved choice.')
     ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',help='Omit this application request from --stage; repeatable; dependencies may still require it')
+    ap.add_argument('--add-package',action='append',default=[],metavar='PACKAGE',help='Require an additional Conda package in --stage or automatic --promote; repeatable; included in the saved review')
     ap.add_argument('--promote','--approve',nargs='?',const=True,type=Path,metavar='OPTIONAL_STAGE_DIR',help='Without a path, automatically prepare/save a new review for the loaded base; add --apply to use its latest saved review. An explicit stage path still works')
     ap.add_argument('--check-permissions',action='store_true',help='Read-only complete known-path permission preflight with private owner-grouped reports; may combine with --promote to inspect candidate paths')
     ap.add_argument('--inspect-trust',action='store_true',help='Read actual CSE/base CA files and configuration; no updates')
@@ -3855,6 +4147,25 @@ def main(argv=None):
     ap.add_argument('--chains-dir',type=Path,help='Approved local incident chain directory; no downloads')
     ap.add_argument('--log-dir',type=Path)
     args = ap.parse_args(argv)
+    if args.python_series and not (args.stage or args.promote):
+        ap.error('--python requires --stage or --promote')
+    if args.compare_baseline or args.compare_spec:
+        allowed={'compare_baseline','compare_spec','current_inventory','required_packages','comparison_output','miniforge','verbose'}
+        if args.compare_baseline and args.compare_spec:ap.error('Choose --compare-spec or --compare-baseline')
+        if args.compare_spec and args.required_packages:ap.error('--compare-spec already defines the required names; no separate --required-packages file is needed')
+        if any(value for key,value in vars(args).items() if key not in allowed):ap.error('Package comparison is read-only; do not combine with update, report or diagnostic modes')
+        if args.current_inventory and args.miniforge:ap.error('Choose a current prefix or --current-inventory, not both')
+        return compare_package_baseline(args)
+    if args.current_inventory or args.required_packages or args.comparison_output:ap.error('Comparison input/output options require --compare-spec or --compare-baseline')
+    if args.find_records is not None:
+        allowed={'find_records','miniforge','log_dir','verbose'}
+        if any(value for key,value in vars(args).items() if key not in allowed):ap.error('--find-records is read-only; combine only with a base path, --log-dir or --verbose')
+        if args.find_records and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',args.find_records):ap.error('--find-records takes a package name only')
+        return find_saved_package_records(args.find_records,args.log_dir,args.miniforge)
+    if args.add_package:
+        if not args.stage and args.promote is not True:ap.error('--add-package requires --stage or automatic --promote; it cannot change an already staged plan')
+        if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in args.add_package):ap.error('--add-package takes package names only')
+        if set(args.add_package)&set(args.stage_skip):ap.error('Cannot both add and omit the same package')
     if args.promote is True:
         if args.stage or args.stage_skip or args.report or args.diagnose or args.inspect_trust or args.trust_only or args.merge_system_ca or args.all_envs or args.only or args.include or args.exclude or args.scan_root or args.upgrade_conda or args.check_permissions or args.check_curl or args.repair_curl or args.permissions_only or args.verify_user or args.export_changes or args.changes_output or args.curl_url or args.diagnostic_timeout is not None:
             ap.error('Automatic --promote prepares/applies the loaded base only; diagnostic commands remain separate')
@@ -3942,7 +4253,8 @@ def main(argv=None):
     if args.promote:env['PYTHONDONTWRITEBYTECODE']='1'
     base = Path(preflight['summary']['base']) if preflight else find_base(args.miniforge,env); conda = base/'bin/conda'
     if not maintainable(base): raise RuntimeError('No user/group maintenance access to base')
-    approved=load_promotion(args.promote,base,holds=preflight['holds']) if args.promote else None
+    approved=load_promotion(args.promote,base,holds=preflight['holds'],python_series=args.python_series) if args.promote else None
+    python_series = approved['python_series'] if approved else DEFAULT_BASE_PYTHON
     if approved and approved['repeat']:
         repeat_args=argparse.Namespace(**vars(args));repeat_args.log_dir=preflight['root']/'repeat-promotion'
         return repair_curl(repeat_args,base,env,promotion=approved)
@@ -4124,7 +4436,7 @@ def main(argv=None):
                         if '::' in pin and not allowed_pin_origin(pin.split('::',1)[0],channel_names,channel_urls,config):
                             raise RuntimeError('Channel-qualified prefix pin outside requested channels: '+pin)
             upgrade_conda = args.upgrade_conda or broad
-            row['package_policy']='base applications retained; all package pins ignored; dependencies solved together and unused dependencies pruned' if broad else 'targeted maintenance; application packages pinned'
+            row['package_policy']='all installed Conda package names retained except documented replacements; version pins ignored; compatible versions solved together' if broad else 'targeted maintenance; application packages pinned'
             if approved:row['package_policy']='promote the reviewed exact package set; versions/builds/checksums locked; packages absent from the candidate removed'
             say('Package policy: '+row['package_policy'])
             holds={}
@@ -4227,6 +4539,8 @@ def main(argv=None):
                     # Lock the planned final versions/builds before the execution solve.
                     final,exact=exact_plan_specs(meta,plan,origins,args.channel,package_config)
                     if broad:
+                        if 'python' in targets:
+                            verify_base_python({'python': {'version': final.get('python', ('', ''))[0]}}, series=python_series)
                         verify_retained(final,retained)
                         retired={r['name'] for r in row['base_intent']['replacements']} & set(final)
                         if retired:raise RuntimeError('Solver retained superseded package names: '+', '.join(sorted(retired)))
@@ -4315,7 +4629,10 @@ def main(argv=None):
                     row['trust_configuration'] = 'configured to use'
                 row['phase'] = 'verify runtime packages and trust bundles'
                 if 'python' in meta:
-                    after=runjson([py,'-I','-c',AUDIT])
+                    after=runjson([py,'-I','-B','-c',AUDIT])
+                    if broad:
+                        row['verified_python'] = verify_base_python(after_meta, after.get('python', ()), series=python_series)
+                        say('Installed base Python verified: ' + row['verified_python'])
                     for n in ('pip','certifi','uv','sigstore'):
                         if n in after['packages'] and version(after['packages'][n])<version(MINIMUM[n]):raise RuntimeError('Runtime package below minimum: '+n)
                     # Check actual embedded bundles in addition to selected CSE bundle.

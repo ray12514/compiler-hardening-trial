@@ -27,7 +27,7 @@ class RepeatPromotionTests(unittest.TestCase):
   native=base/'ssl/cacert.pem';native.write_text(good[0]+bad);(base/'ssl/cert.pem').symlink_to('cacert.pem')
   source=root/'system.pem';source.write_text(good[1]+bad)
   installed={name:{'name':name,'version':value,'build':'0','subdir':'noarch','channel':'conda-forge','sha256':'c'*64,'md5':'d'*32,'depends':deps}
-    for name,value,deps in [('conda',m.CONDA_MINIMUM,['python']),('python','3.12.9',[]),('conda-libmamba-solver','26.10.0',['python']),
+    for name,value,deps in [('conda',m.CONDA_MINIMUM,['python']),('python',m.BASE_PYTHON_MINIMUMS[m.DEFAULT_BASE_PYTHON],[]),('conda-libmamba-solver','26.10.0',['python']),
       ('ca-certificates',m.MINIMUM['ca-certificates'],[]),('certifi',m.MINIMUM['certifi'],['python']),('pip',m.MINIMUM['pip'],['python']),
       ('numpy','2.0',['python']),('libcurl','8.23.0',['openssl >=3.5']),('openssl','3.5.0',[])]}
   curl={'name':'curl','version':'8.23.0','build':'0','subdir':'noarch','channel':'conda-forge','sha256':'e'*64,'md5':'f'*32,'depends':['libcurl ==8.23.0 0']}

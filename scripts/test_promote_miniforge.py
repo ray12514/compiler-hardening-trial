@@ -8,13 +8,23 @@ m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 
 
 class PromotionTests(unittest.TestCase):
+ def test_old_candidate_cannot_silently_remove_previously_installed_mpi4py(self):
+  with tempfile.TemporaryDirectory() as directory:
+   base,stage,before,after,summary,save=self.fixture(Path(directory))
+   before['mpi4py']=dict(before['app'],name='mpi4py')
+   save(base,before);summary['source_state_after']=m.stage_source_state(base)
+   (stage/'stage-summary.json').write_text(json.dumps(summary))
+   with self.assertRaisesRegex(RuntimeError,'mpi4py'):
+    m.load_promotion(stage,base)
+   self.assertIn('mpi4py',m.records(base))
+
  def fixture(self,root):
   base=root/'base';(base/'conda-meta').mkdir(parents=True);(base/'bin').mkdir()
   (base/'bin/conda').touch();(base/'bin/python').touch();(base/'bin/python').chmod(0o755);(base/'conda-meta/history').write_text('original history')
   (base/'.condarc').write_text('pinned_packages: [certifi==2024.12.14]\n')
   before={n:{'name':n,'version':v,'build':'0','subdir':'noarch','channel':'conda-forge','sha256':'a'*64,'md5':'b'*32} for n,v in (
    ('conda','24.11.2'),('python','3.12.8'),('conda-libmamba-solver','24.9.0'),('certifi','2024.12.14'),('ca-certificates','2024.12.14'),('pip','24.3.1'),('app','1'),('old-runtime','1'))}
-  after={n:dict(r,version={'conda':'26.9.4','python':'3.14.10','conda-libmamba-solver':'26.10.0','certifi':'2026.10.23',
+  after={n:dict(r,version={'conda':'26.9.4','python':m.BASE_PYTHON_MINIMUMS[m.DEFAULT_BASE_PYTHON],'conda-libmamba-solver':'26.10.0','certifi':'2026.10.23',
                          'ca-certificates':'2026.10.23','pip':'26.2.2','app':'2'}[n],sha256='c'*64,md5='d'*32)
          for n,r in before.items() if n!='old-runtime'}
   for name in ('curl','libcurl'):after[name]={'name':name,'version':'8.23.0','build':'0','subdir':'noarch','channel':'conda-forge','sha256':'c'*64,'md5':'d'*32}
@@ -25,7 +35,8 @@ class PromotionTests(unittest.TestCase):
   save(base,before)
   stage=root/'stage';(stage/'env/conda-meta').mkdir(parents=True);save(stage/'env',after);(stage/'pkgs').mkdir()
   summary={'status':'ready-for-review','source_base':str(base),'source_metadata_unchanged':True,'source_ca_unchanged':True,
-           'source_state_after':m.stage_source_state(base),'requested_roots':sorted(after),'conda_update':{'target':'26.9.4','latest_available':'26.9.4'}}
+           'source_state_after':m.stage_source_state(base),'requested_roots':sorted(after),'omitted_requests':['old-runtime'],
+           'conda_update':{'target':'26.9.4','latest_available':'26.9.4'}}
   (stage/'stage-summary.json').write_text(json.dumps(summary));(stage/'candidate-packages.json').write_text(json.dumps(after))
   (stage/'candidate-plan.json').write_text(json.dumps({'success':True,'actions':{'LINK':list(after.values())}}))
   return base,stage,before,after,summary,save
@@ -48,6 +59,15 @@ class PromotionTests(unittest.TestCase):
     elif case=='missing-hash':after['app'].update(sha256=None,md5=None);(stage/'candidate-packages.json').write_text(json.dumps(after))
     else:(stage/'candidate-plan.json').write_text(json.dumps({'actions':{'LINK':[r for n,r in after.items() if n!='app']}}))
     with self.assertRaises(RuntimeError):m.load_promotion(stage,base)
+
+ def test_existing_stage_with_different_python_series_requires_new_review(self):
+  with tempfile.TemporaryDirectory() as directory:
+   base,stage,before,after,summary,save=self.fixture(Path(directory))
+   after['python']['version']='3.14.10'
+   (stage/'candidate-packages.json').write_text(json.dumps(after))
+   with self.assertRaisesRegex(RuntimeError,'CVE-2026-115557'):
+    m.load_promotion(stage,base)
+   self.assertEqual(m.records(base),before)
 
  def test_permission_block_stops_before_source_writes_and_does_not_relax_reviewed_version(self):
   with tempfile.TemporaryDirectory() as directory:
@@ -74,7 +94,7 @@ class PromotionTests(unittest.TestCase):
    def fake(argv,**kwargs):
     argv=list(map(str,argv));calls.append((argv,kwargs.get('env',{})))
     if '-c' in argv and argv[argv.index('-c')+1]==m.AUDIT:
-     data={'python':[3,14,10],'packages':{'pip':installed['pip']['version'],'certifi':installed['certifi']['version']},'bundles':{}}
+     data={'python':list(m.version(installed['python']['version'])),'packages':{'pip':installed['pip']['version'],'certifi':installed['certifi']['version']},'bundles':{}}
     else:
      values=argv[5:] if '-c' in argv else argv[1:]
      if '__cse_solver_probe__' in values:data={'success':True,'solver':'libmamba'}

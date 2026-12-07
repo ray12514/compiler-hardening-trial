@@ -21,8 +21,12 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name).resolve()
   self.base,stage,self.installed,self.curl,self.save,self.source,self.good=repeat_tests.RepeatPromotionTests().fixture(self.root)
   shutil.rmtree(stage)  # Teammate no longer has the old stage, or any maintenance marker.
+  self.installed['python'].update(version='3.14.10',build='cp314')
+  self.installed['numpy']['build']='py314'
+  self.save(self.base,self.installed)
   self.home=self.root/'home';self.home.mkdir();self.calls=[];self.permission_checks=[];self.fail_preview=False
   self.changed_execution_hash=False
+  self.target_series=m.DEFAULT_BASE_PYTHON
   self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
   self.stack.enter_context(patch.object(m.Path,'home',return_value=self.home))
   self.stack.enter_context(patch.object(m,'maintenance_gid',return_value=os.getegid()))
@@ -31,26 +35,43 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.stack.enter_context(patch.object(m,'system_bundle',return_value=self.source))
   self.stack.enter_context(patch.object(m,'public_permissions',side_effect=self.permissions))
   self.stack.enter_context(patch.object(m.subprocess,'run',side_effect=self.fake_cli))
-  self.stage=self.stack.enter_context(patch.object(m,'stage_base',side_effect=AssertionError('Updated base must not restage')))
+  self.stage=self.stack.enter_context(patch.object(m,'stage_base',wraps=m.stage_base))
 
  def permissions(self,*args):
   self.permission_checks.append(m.blocked_pem_entries((self.base/'ssl/cacert.pem').read_text()));return []
 
  def fake_cli(self,argv,**kwargs):
   program=argv[4];values=argv[5:];self.calls.append((values,dict(kwargs['env'])))
-  if program==m.CURL_PROBE:data={'version':'8.23.0','loaded_libcurl':'8.23.0','selected_on_path':str(self.base/'bin/curl')}
+  runtime=Path(argv[0]).parent.parent
+  abi=self.target_series.replace('.','')
+  candidate=dict(self.installed,curl=dict(self.curl),numpy=dict(self.installed['numpy'],version='2.1',build='py'+abi),
+                 python=dict(self.installed['python'],version=m.BASE_PYTHON_MINIMUMS[self.target_series],build='cp'+abi))
+  if any(value=='mpi4py' or value.startswith('mpi4py=') or '::mpi4py=' in value for value in values):
+   candidate['mpi4py']=dict(self.installed['numpy'],name='mpi4py',version='4.1.0')
+  if program==m.CURL_PROBE:data={'version':'8.23.0','loaded_libcurl':'8.23.0','selected_on_path':str(runtime/'bin/curl')}
   elif program==m.CURL_HTTPS_PROBE:data={'http_status':'200'}
+  elif program==m.AUDIT:data={'python':list(m.version(m.records(runtime)['python']['version'])),'packages':{'pip':m.MINIMUM['pip'],'certifi':m.MINIMUM['certifi']},'bundles':{}}
+  elif values[:1]==['__cse_solver_probe__']:data={'solver':'libmamba','success':True}
   elif '--show' in values:data={}
+  elif values[:1]==['search']:data={'conda':[{'version':m.CONDA_MINIMUM}]}
+  elif '--explicit' in values:return subprocess.CompletedProcess(argv,0,'@EXPLICIT\n','')
+  elif values[:1]==['info']:data={'platform':'linux-64'}
   elif '--dry-run' in values:
    if self.fail_preview:return subprocess.CompletedProcess(argv,1,'','review solve failed')
-   data={'success':True,'actions':{'LINK':[self.curl]}}
+   data={'success':True,'actions':{'LINK':list(candidate.values()),'UNLINK':list(self.installed.values()) if values[:1]==['install'] else []}}
+  elif values[:1]==['create']:
+   target=Path(values[values.index('-p')+1]);self.save(target,candidate)
+   (target/'bin').mkdir();(target/'bin/python').touch();(target/'bin/conda').touch()
+   (target/'ssl').mkdir();(target/'ssl/cacert.pem').write_bytes(self.source.read_bytes())
+   data={'success':True}
   elif values[:1]==['install']:
    self.assertIn('CSE_CONDA_APPROVED_PLAN',kwargs['env'])
    guard=json.loads(Path(kwargs['env']['CSE_CONDA_APPROVED_PLAN']).read_text())
    self.assertEqual(guard['packages']['curl']['sha256'],self.curl['sha256'])
-   self.installed['curl']=dict(self.curl)
+   self.installed.clear();self.installed.update(candidate)
    if self.changed_execution_hash:self.installed['curl']['sha256']='a'*64
    self.save(self.base,self.installed);(self.base/'bin/curl').touch();data={'success':True}
+  elif values[:1]==['config']:data={'success':True}
   else:raise AssertionError('Unexpected subprocess: '+str(values))
   return subprocess.CompletedProcess(argv,0,json.dumps(data),'')
 
@@ -61,21 +82,64 @@ class AutomaticPromotionTests(unittest.TestCase):
  def pointer(self):return m.approval_scope(self.base)/'latest.json'
  def review_root(self):return Path(json.loads(self.pointer().read_text())['directory'])
 
- def test_teammate_can_review_then_apply_without_any_old_path_or_rebuild(self):
+ def test_current_base_does_not_bypass_full_candidate_refresh(self):
+  self.stage.side_effect=RuntimeError('full candidate refresh reached')
+  result,output=self.command('--promote')
+  self.stage.assert_called_once()
+  self.assertEqual(result,2)
+  self.assertIn('full candidate refresh reached',output)
+
+ def test_missing_mpi4py_can_be_requested_reviewed_and_applied(self):
+  self.assertNotIn('mpi4py',self.installed)
+  result,output=self.command('--promote','--add-package','mpi4py')
+  self.assertEqual(result,0,output)
+  self.assertNotIn('mpi4py',self.installed)
+  review=json.loads((self.review_root()/'review.json').read_text())
+  self.assertEqual(review['options']['add_package'],['mpi4py'])
+  self.assertTrue(any(values[:1]==['create'] and 'mpi4py' in values for values,env in self.calls))
+  result,output=self.command('--promote','--apply')
+  self.assertEqual(result,0,output)
+  self.assertEqual(self.installed['mpi4py']['version'],'4.1.0')
+
+ def test_teammate_can_review_full_refresh_then_apply_without_any_old_path(self):
   old=json.loads(json.dumps(self.installed));native=(self.base/'ssl/cacert.pem').read_bytes();source=self.source.read_bytes()
   result,output=self.command('--promote');self.assertEqual(result,0,output)
   root=self.review_root();self.assertIn(str(root),output);self.assertIn('no old stage needed',output)
   self.assertEqual(self.installed,old);self.assertEqual((self.base/'ssl/cacert.pem').read_bytes(),native);self.assertFalse(self.permission_checks)
   self.assertEqual(root.stat().st_mode&0o777,0o700);self.assertEqual((root/'review.json').stat().st_mode&0o777,0o600)
-  review=json.loads((root/'review.json').read_text());self.assertEqual(review['kind'],'maintenance')
-  self.assertEqual([row['name'] for row in review['plan']['actions']['LINK']],['curl'])
-  self.assertFalse(any('--yes' in values for values,env in self.calls));self.calls.clear()
+  review=json.loads((root/'review.json').read_text());self.assertEqual(review['kind'],'stage')
+  self.assertTrue(any(values[:1]==['search'] for values,env in self.calls))
+  self.assertFalse(any(values[:1]==['install'] and '--yes' in values for values,env in self.calls));self.calls.clear()
   result,output=self.command('--promote','--apply');self.assertEqual(result,0,output)
-  self.assertFalse(any('--dry-run' in values or 'search' in values for values,env in self.calls))
-  self.assertEqual({n:r for n,r in self.installed.items() if n!='curl'},old)
+  self.assertFalse(any(values[:1] in (['create'],['search']) for values,env in self.calls))
+  self.assertEqual((self.installed['numpy']['version'],self.installed['numpy']['build']),('2.1','py312'))
+  self.assertEqual((self.installed['python']['version'],self.installed['python']['build']),('3.12.16','cp312'))
+  migrated={'curl','numpy','python'}
+  self.assertEqual({n:r for n,r in self.installed.items() if n not in migrated},{n:r for n,r in old.items() if n not in migrated})
   self.assertEqual(self.permission_checks,[{}]);self.assertFalse(m.blocked_pem_entries((self.base/'ssl/cacert.pem').read_text()))
   self.assertEqual(self.source.read_bytes(),source);self.assertEqual(json.loads(self.pointer().read_text())['status'],'applied')
-  self.assertTrue((root/'review.json').is_file());self.stage.assert_not_called()
+  self.assertTrue((root/'review.json').is_file());self.stage.assert_called_once()
+
+ def test_315_base_can_move_to_314_using_the_saved_review(self):
+  self.target_series='3.14'
+  self.installed['python'].update(version='3.15.2',build='cp315')
+  self.installed['numpy']['build']='py315'
+  self.save(self.base,self.installed)
+  result,output=self.command('--promote','--python','3.14')
+  self.assertEqual(result,0,output)
+  self.assertEqual(self.installed['python']['version'],'3.15.2')
+  review=json.loads((self.review_root()/'review.json').read_text())
+  stage=json.loads((Path(review['stage'])/'stage-summary.json').read_text())
+  self.assertEqual(review['options']['python_series'],'3.14')
+  self.assertEqual(stage['python_request'],'python>=3.14.10,<3.15.0a0')
+  self.assertTrue(any('python>=3.14.10,<3.15.0a0' in values for values,env in self.calls if '--dry-run' in values and values[0]=='create'))
+  with self.assertRaisesRegex(RuntimeError,'Options differ'):
+   self.command('--promote','--apply','--python','3.12')
+  self.assertFalse(any(values[:1]==['install'] and '--yes' in values for values,env in self.calls))
+  self.assertEqual(self.command('--promote','--apply')[0],0)
+  self.assertEqual(self.installed['python']['version'],'3.14.10')
+  self.assertEqual(self.installed['numpy']['build'],'py314')
+  self.assertFalse(m.blocked_pem_entries((self.base/'ssl/cacert.pem').read_text()))
 
  def test_saved_review_can_be_reported_without_module_access_or_network(self):
   self.assertEqual(self.command('--promote')[0],0);root=self.review_root();self.calls.clear()
@@ -102,7 +166,7 @@ class AutomaticPromotionTests(unittest.TestCase):
   other=self.root/'other-base';other.mkdir()
   with patch.object(m,'find_base',return_value=other),self.assertRaisesRegex(RuntimeError,'run --promote first'):
    self.command('--promote','--apply')
-  self.assertFalse(any('--yes' in values for values,env in self.calls))
+  self.assertFalse(any(values[:1]==['install'] and '--yes' in values for values,env in self.calls))
 
  def test_base_or_os_source_changes_require_a_new_review(self):
   for change in ('package','system-ca'):
@@ -111,7 +175,7 @@ class AutomaticPromotionTests(unittest.TestCase):
     if change=='package':self.installed['numpy']['version']='2.1';self.save(self.base,self.installed)
     else:self.source.write_text(self.source.read_text()+'\n')
     with self.assertRaisesRegex(RuntimeError,'changed since review'):self.command('--promote','--apply')
-  self.assertFalse(any('--yes' in values for values,env in self.calls))
+  self.assertFalse(any(values[:1]==['install'] and '--yes' in values for values,env in self.calls))
 
  def test_failed_new_review_does_not_fall_back_to_an_older_ready_review(self):
   self.assertEqual(self.command('--promote')[0],0);first=self.review_root();self.fail_preview=True
@@ -121,19 +185,22 @@ class AutomaticPromotionTests(unittest.TestCase):
  def test_tampered_saved_review_and_options_are_rejected(self):
   self.assertEqual(self.command('--promote')[0],0)
   with self.assertRaisesRegex(RuntimeError,'Options differ'):self.command('--promote','--apply','--channel','another-channel')
+  with self.assertRaisesRegex(RuntimeError,'Options differ'):self.command('--promote','--apply','--add-package','mpi4py')
   file=self.review_root()/'review.json';file.write_text(file.read_text()+'\n')
   with self.assertRaisesRegex(RuntimeError,'review changed'):self.command('--promote','--apply')
 
  def test_hash_mismatch_after_install_is_not_reported_as_complete(self):
   self.assertEqual(self.command('--promote')[0],0);self.changed_execution_hash=True
   result,output=self.command('--promote','--apply');self.assertEqual(result,2,output)
-  self.assertIn('checksums/platforms differ',output);self.assertFalse(self.permission_checks)
+  self.assertIn('differ from reviewed checksums/platforms',output);self.assertFalse(self.permission_checks)
 
- def test_after_success_another_review_and_apply_skip_all_package_transactions(self):
+ def test_after_success_another_review_refreshes_the_complete_package_set(self):
   self.assertEqual(self.command('--promote')[0],0);self.assertEqual(self.command('--promote','--apply')[0],0)
   self.calls.clear();self.assertEqual(self.command('--promote')[0],0)
   self.assertEqual(self.command('--promote','--apply')[0],0)
-  self.assertFalse(any(values[:1]==['install'] or 'search' in values for values,env in self.calls))
+  self.assertTrue(any(values[:1]==['search'] for values,env in self.calls))
+  self.assertTrue(any(values[:1]==['create'] for values,env in self.calls))
+  self.assertEqual(self.installed['numpy']['version'],'2.1')
 
 
 class AutomaticInitialRolloutTests(unittest.TestCase):
@@ -175,7 +242,7 @@ class AutomaticInitialRolloutTests(unittest.TestCase):
     if program==m.CURL_PROBE:data={'version':'8.23.0','loaded_libcurl':'8.23.0'}
     elif program==m.AUDIT:
      meta=m.records(runtime)
-     data={'python':[3,14,10],'packages':{'pip':meta['pip']['version'],'certifi':meta['certifi']['version']},'bundles':{}}
+     data={'python':list(m.version(meta['python']['version'])),'packages':{'pip':meta['pip']['version'],'certifi':meta['certifi']['version']},'bundles':{}}
     elif values[:1]==['__cse_solver_probe__']:data={'solver':'libmamba','success':True}
     elif '--show' in values:data={}
     elif values[:1]==['search']:data={'conda':[{'version':m.CONDA_MINIMUM}]}
