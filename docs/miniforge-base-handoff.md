@@ -2,7 +2,7 @@
 
 Copy `patch_miniforge_trust.py` and this `README.md` together from the shared
 handoff folder. This directory only needs those two files. Confirm the script
-prints revision 49 or newer with `python3 patch_miniforge_trust.py --version`.
+prints revision 50 or newer with `python3 patch_miniforge_trust.py --version`.
 Contact Ravon directly for a fresh copy or the detailed retrieval guide.
 Load the intended site/compiler and Miniforge module. Run with Python 3.8+ as the
 maintenance account (`cse` group), not root. The existing Miniforge installation
@@ -28,7 +28,7 @@ such as `mpi4py`, unless explicitly omitted or replaced by a documented migratio
 Package versions/builds may change together. Conflicts stop the review; packages
 are not silently dropped. Every new review refreshes packages, even after an
 earlier rollout. No old stage directory is needed.
-Run a fresh review with revision 49 and require **Review READY** before continuing.
+Run a fresh review with revision 50 and require **Review READY** before continuing.
 The review checks the candidate's running Python against its package record.
 
 **2. Apply that review.**
@@ -53,27 +53,40 @@ If the base or CA sources changed after review, rerun step 1, then step 2.
 Use the normal maintenance window/recovery arrangements and stop concurrent base
 updates/jobs before applying. Repeat for each distinct GCC/Intel installation.
 
-**If changing Python series fails to solve.** The default review requests every
-package name from the current base. To return from 3.15 to 3.14 using an
-explicit set of required packages, run a fresh review:
+## If the Python 3.14 review cannot solve
+
+The default review requests every installed package name. If you lack the
+original YAML or a saved inventory, load the affected base and run:
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
+python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
 ```
 
-Use the original Conda YAML, a text list of required Conda packages, or a saved
-`source-packages.json` or `000-before-packages.json` from before the 3.15 update.
-The file supplies package names. Conda chooses versions, builds, and
-dependencies for 3.14 from the configured channels. Include every application
-users still need. Add a missing requirement with `--add-package PACKAGE`.
-Check the **Packages removed from the shared base if applied** line in
-`stage/review.md` before applying. The normal apply command uses the saved plan.
+This keeps requests recorded in Conda history, installed top-level packages,
+`mpi4py` if present, and the core Python, Conda, curl and security packages.
+Conda chooses compatible library versions and builds. Inspect the required names
+and the **Packages removed from the shared base if applied** line in
+`stage/review.md`. History can miss a package used directly by your team.
+Use `--add-package PACKAGE` to require it, then review again. Apply uses the
+usual `--promote --apply` command.
 
-For the previous failure, use
-`python3 patch_miniforge_trust.py --report /path/to/failed-review`
-with the printed review directory. The saved stage report points to the
-`stage/command-*.json` file for the dry run. Its `stdout` and `stderr` contain the
-complete solver message.
+If the previous review failed, print the full saved solver output without
+rerunning the solve:
+
+```bash
+python3 patch_miniforge_trust.py --report /path/to/failed-review --verbose
+```
+
+Use the printed review folder. Look for the package that requires a different
+Python series, ABI or library range and the parent package that requires it.
+A mention of Boost, LLVM or libxml in the output can be part of a dependency
+chain. If the actual blocker is a top-level request the team can drop, rerun
+the history review with `--stage-skip PACKAGE`. Conda can still include that
+package when a retained application needs it. Use `--package-set FILE` instead
+when you have the original Conda request list or a suitable pre-update
+`source-packages.json` or `000-before-packages.json`. To find old snapshots,
+run `python3 patch_miniforge_trust.py --find-records python` as the account
+that ran the earlier update.
 
 **Find what was installed before an earlier update.** Run as the account that
 performed that update:
@@ -205,7 +218,7 @@ Miniforge setup and run as the account that owns the affected files. Confirm the
 printed `Base` path matches that installation before applying:
 
 ```bash
-python3 patch_miniforge_trust.py --version  # require revision 49 or newer
+python3 patch_miniforge_trust.py --version  # require revision 50 or newer
 python3 patch_miniforge_trust.py --permissions-only
 python3 patch_miniforge_trust.py --permissions-only --apply
 ```

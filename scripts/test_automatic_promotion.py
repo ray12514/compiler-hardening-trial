@@ -51,7 +51,10 @@ class AutomaticPromotionTests(unittest.TestCase):
    candidate['mpi4py']=dict(self.installed['numpy'],name='mpi4py',version='4.1.0')
   if self.incompatible_package:
    candidate.pop(self.incompatible_package,None)
-   candidate['libboost-python']=dict(self.installed['numpy'],name='libboost-python',version='1.88.0',build='py'+abi)
+   candidate['numpy']['depends']=['python','libboost-python']
+   candidate['libboost-python']=dict(self.installed['numpy'],name='libboost-python',version='1.88.0',build='py'+abi,depends=['python'])
+   if 'mpi4py' in candidate:
+    candidate['mpi4py']['depends']=['python']
   if program==m.CURL_PROBE:data={'version':'8.23.0','loaded_libcurl':'8.23.0','selected_on_path':str(runtime/'bin/curl')}
   elif program==m.CURL_HTTPS_PROBE:data={'http_status':'200'}
   elif program==m.AUDIT:data={'python':list(m.version(m.records(runtime)['python']['version'])),'packages':{'pip':m.MINIMUM['pip'],'certifi':m.MINIMUM['certifi']},'bundles':{}}
@@ -164,6 +167,10 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.assertEqual(result,2,output)
   self.assertIn('Could not solve for the environment',output)
   self.assertIn(self.incompatible_package,self.installed)
+  _,report=self.command('--report',str(self.review_root()),'--verbose')
+  self.assertIn('Complete solver output (stdout/stderr)',report)
+  self.assertIn('Solver stdout:',report)
+  self.assertIn(self.incompatible_package+' requires Python 3.15',report)
 
   result,output=self.command('--promote','--python','3.14','--package-set',str(package_set))
   self.assertEqual(result,0,output)
@@ -180,6 +187,26 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.assertEqual(self.installed['python']['version'],'3.14.10')
   self.assertNotIn(self.incompatible_package,self.installed)
   self.assertEqual(self.installed['libboost-python']['build'],'py314')
+
+ def test_from_history_uses_installed_records_without_a_package_file(self):
+  self.target_series='3.14'
+  self.incompatible_package='python315-only-library'
+  self.installed['python'].update(version='3.15.2',build='cp315')
+  for name in (self.incompatible_package,'mpi4py'):
+   self.installed[name]=dict(self.installed['numpy'],name=name,version='1')
+  self.installed['numpy']['depends']=['python',self.incompatible_package,'mpi4py']
+  self.save(self.base,self.installed)
+  result,output=self.command('--promote','--python','3.14','--from-history')
+  self.assertEqual(result,0,output)
+  stage=json.loads((self.review_root()/'stage/stage-summary.json').read_text())
+  self.assertIn(self.incompatible_package,stage['solver_managed_requests'])
+  self.assertIn('numpy',stage['requested_roots'])
+  self.assertIn('mpi4py',stage['requested_roots'])
+  self.assertIn('pip',stage['requested_roots'])
+  self.assertIn(self.incompatible_package,self.installed)
+  self.assertEqual(self.command('--promote','--apply')[0],0)
+  self.assertNotIn(self.incompatible_package,self.installed)
+  self.assertIn('mpi4py',self.installed)
 
  def test_python_315_requires_explicit_review_and_is_saved_for_apply(self):
   self.target_series='3.15'

@@ -1,6 +1,6 @@
 # Miniforge base rollout: team handoff
 
-Use the [short two-step README](miniforge-base-handoff.md) with revision 49 or newer.
+Use the [short two-step README](miniforge-base-handoff.md) with revision 50 or newer.
 Copy the updated script and README together; no repository checkout is needed on
 the target system. Load the intended site/compiler and Miniforge module first.
 
@@ -15,7 +15,7 @@ Review the first command's planned changes and require **Review READY** before
 running the second. No old stage path, separate staging command, or preliminary
 package update is needed. `--approve` is an alias for `--promote`.
 
-Use revision 49 on every system, including installations that ran an earlier
+Use revision 50 on every system, including installations that ran an earlier
 rollout. Start with a fresh review. Supported choices are 3.11 through 3.15,
 with 3.12 as the default. To approve Python 3.15, start the review with
 `--promote --python 3.15`, including on a base that already runs 3.15.
@@ -234,8 +234,8 @@ directory, along with their source commit record. No repository checkout is kept
   git -C "$cse_fetch_dir/repo" show HEAD:docs/miniforge-base-handoff.md \
     > "$cse_fetch_dir/README.md"
   cse_version="$(python3 "$cse_fetch_dir/patch_miniforge_trust.py" --version)"
-  if ! test "${cse_version##* }" -ge 49; then
-    echo "Expected Miniforge script revision 49 or newer. Fetched $cse_version." >&2
+  if ! test "${cse_version##* }" -ge 50; then
+    echo "Expected Miniforge script revision 50 or newer. Fetched $cse_version." >&2
     exit 1
   fi
   git -C "$cse_fetch_dir/repo" rev-parse HEAD > "$cse_fetch_dir/patch_miniforge_trust.commit"
@@ -257,7 +257,7 @@ Start with a fresh shell when switching between GCC and Intel setups so old
 activation/export settings do not select the previous installation or CA file.
 
 ```bash
-python3 patch_miniforge_trust.py --version  # revision 49 or newer
+python3 patch_miniforge_trust.py --version  # revision 50 or newer
 python3 patch_miniforge_trust.py --base-guide
 ```
 
@@ -271,27 +271,40 @@ promotion and native PEM maintenance require the maintenance account's effective
 access and membership in the exact `cse` group. Do not run as root. Normal user
 verification needs no maintenance write access or `cse` membership.
 
-**If changing Python series fails to solve.** The default review requests every
-package name from the current base. To return from 3.15 to 3.14 using an
-explicit set of required packages, run a fresh review:
+## If the Python 3.14 review cannot solve
+
+The default review requests every installed package name. If you lack the
+original YAML or a saved inventory, load the affected base and run:
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
+python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
 ```
 
-Use the original Conda YAML, a text list of required Conda packages, or a saved
-`source-packages.json` or `000-before-packages.json` from before the 3.15 update.
-The file supplies package names. Conda chooses versions, builds, and
-dependencies for 3.14 from the configured channels. Include every application
-users still need. Add a missing requirement with `--add-package PACKAGE`.
-Check the **Packages removed from the shared base if applied** line in
-`stage/review.md` before applying. The normal apply command uses the saved plan.
+This keeps requests recorded in Conda history, installed top-level packages,
+`mpi4py` if present, and the core Python, Conda, curl and security packages.
+Conda chooses compatible library versions and builds. Inspect the required names
+and the **Packages removed from the shared base if applied** line in
+`stage/review.md`. History can miss a package used directly by your team.
+Use `--add-package PACKAGE` to require it, then review again. Apply uses the
+usual `--promote --apply` command.
 
-For the previous failure, use
-`python3 patch_miniforge_trust.py --report /path/to/failed-review`
-with the printed review directory. The saved stage report points to the
-`stage/command-*.json` file for the dry run. Its `stdout` and `stderr` contain the
-complete solver message.
+If the previous review failed, print the full saved solver output without
+rerunning the solve:
+
+```bash
+python3 patch_miniforge_trust.py --report /path/to/failed-review --verbose
+```
+
+Use the printed review folder. Look for the package that requires a different
+Python series, ABI or library range and the parent package that requires it.
+A mention of Boost, LLVM or libxml in the output can be part of a dependency
+chain. If the actual blocker is a top-level request the team can drop, rerun
+the history review with `--stage-skip PACKAGE`. Conda can still include that
+package when a retained application needs it. Use `--package-set FILE` instead
+when you have the original Conda request list or a suitable pre-update
+`source-packages.json` or `000-before-packages.json`. To find old snapshots,
+run `python3 patch_miniforge_trust.py --find-records python` as the account
+that ran the earlier update.
 
 ## Optional inspection and troubleshooting
 

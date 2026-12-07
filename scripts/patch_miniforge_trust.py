@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CSE Miniforge certificate maintenance, revision 49 (2026-12-07).
+"""CSE Miniforge certificate maintenance, revision 50 (2026-12-07).
 
 Python 3.8+, standard library for maintenance. YAML comparison reuses an existing
 ruamel.yaml/PyYAML parser, locally or in the selected Miniforge. Run maintenance
@@ -254,8 +254,8 @@ BASE_PYTHON_MINIMUMS = {
     '3.15': '3.15.2',
 }
 DEFAULT_BASE_PYTHON = '3.12'
-SCRIPT_REVISION = 49
-BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 49)
+SCRIPT_REVISION = 50
+BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 50)
 
 Use the updated standalone script. Load the intended site/compiler and Miniforge
 module. Run as the maintenance account (cse group), never root. No old stage path,
@@ -273,11 +273,12 @@ Miniforge replacement or preliminary package update is needed.
    Review changes and require
    Review READY. Missing packages may be explicitly requested with, for example,
    --promote --add-package mpi4py; that addition is saved in the review.
-   If moving from 3.15 to 3.14 fails to solve, start a new review with the original
-   application list or a saved inventory from before the 3.15 update:
-   python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
-   Review changes and removals in stage/review.md. For a failed review, use
-   --report with its printed directory to find the complete solver command log.
+   If moving from 3.15 to 3.14 fails and no package list is available, run:
+   python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
+   This uses Conda history and the installed dependency records. Check required
+   names and removals in stage/review.md. With an original application list or a
+   pre-update inventory, use --package-set FILE instead of --from-history.
+   Use --report REVIEW_DIR --verbose to read the complete saved solver output.
 
 2. Apply that saved review:
    python3 patch_miniforge_trust.py --promote --apply
@@ -2110,7 +2111,7 @@ def report_directory(directory):
 
 def report_existing(directory, verbose=False):
     directory = report_directory(directory)
-    if (directory/'review.json').is_file():return report_automatic_review(directory)
+    if (directory/'review.json').is_file():return report_automatic_review(directory, verbose)
     if (directory/'verification-summary.json').is_file():return report_user_verification(directory)
     if (directory/'permission-summary.json').is_file() and not (directory/'summary.json').is_file():
         print('READ-ONLY PERMISSION REPORT: '+str(directory))
@@ -2862,7 +2863,7 @@ def load_promotion(directory, base, holds=None, python_series=None):
     if not repeat:
         intent = base_package_intent(before, ignore_pins=True)
         if 'package_set' in summary:
-            retained, _, _ = stage_requests(before, intent, (), target,
+            retained, _, _ = stage_requests(before, intent, summary.get('omitted_requests', ()), target,
                 added=summary.get('added_requests', ()), python_series=reviewed_series,
                 package_names=summary['package_set']['names'])
         else:
@@ -2938,6 +2939,25 @@ def stage_source_state(base, meta=None):
         except FileNotFoundError:controls[name]=None
         except OSError as exc:controls[name]={'unreadable':str(exc)}
     return {'packages':hashlib.sha256(json.dumps(meta,sort_keys=True).encode()).hexdigest(),'controls':controls}
+
+
+def inferred_package_names(meta, explicit_requests):
+    # A dependency can also be a user-facing application. Keep explicit
+    # requests, installed top-level packages, and the team's MPI Python API.
+    installed = set(meta)
+    graph = {name: {spec_name(dep) for dep in record.get('depends', ())} & installed
+             for name, record in meta.items()}
+    dependencies = set().union(*graph.values())
+    roots = (installed - dependencies) | (set(explicit_requests) & installed) | ({'mpi4py'} & installed)
+    reached = set()
+    pending = list(roots)
+    while pending:
+        name = pending.pop()
+        if name not in reached:
+            reached.add(name)
+            pending.extend(graph[name] - reached)
+    # Retain components that have no top-level package, such as isolated cycles.
+    return roots | (installed - reached)
 
 
 def stage_requests(meta, intent, skipped, conda_minimum, added=(), python_series=DEFAULT_BASE_PYTHON, package_names=None):
@@ -3112,7 +3132,9 @@ def write_stage_report(root, summary, before, after):
            'Not-selected dependencies are not findings of deprecation or unavailability.','']
     if summary.get('omitted_requests'):lines+=['Explicitly omitted requests: '+', '.join(summary['omitted_requests']), '']
     if 'package_set' in summary:
-        lines += ['Requested package set: `'+escape(summary['package_set']['path'])+'`.','']
+        package_set = summary['package_set']
+        lines += ['Requested package set: '+escape(package_set['format'])+' from `'+escape(package_set['path'])+'`.','',
+                  'Required package names: '+', '.join(summary.get('requested_roots', ()))+'.','']
         if summary['status']=='ready-for-review':
             removed = sorted(set(before)-set(after))
             lines += ['Packages removed from the shared base if applied: '+(', '.join(removed) or 'none')+'.','']
@@ -3147,13 +3169,20 @@ def report_stage_existing(root, verbose=False):
     print('Package policy: '+summary.get('package_policy','fresh compatible application solve'))
     print('Comparison: '+', '.join('%s=%s'%item for item in summary['comparison_counts'].items()))
     for row in rows:
-        if row['status']=='unchanged' and not verbose:continue
+        if row['status']=='not-installed' or (row['status']=='unchanged' and not verbose):continue
         print('  %s | %s=%s -> %s=%s | %s | %s'%(row['package'],row['before_version'] or 'absent',row['before_build'],
               row['after_version'] or 'absent',row['after_build'],row['status'],row['note']))
     for issue in summary['issues']:print('  Issue: '+redact_verification(issue))
     for command in summary.get('commands', ()):
         if command['phase']=='solve fresh candidate (dry run)' and summary['status']=='solve-failed':
-            print('  Complete solver output (stdout/stderr): '+str(root/command['file']))
+            path = root / command['file']
+            print('  Complete solver output (stdout/stderr): '+str(path))
+            if verbose and path.is_file():
+                result = json.loads(path.read_text())
+                for stream in ('stdout', 'stderr'):
+                    if result.get(stream):
+                        print('  Solver '+stream+':')
+                        print(redact_verification(result[stream]))
     print('Full review: '+str(root/'review.md'))
     print('No updates, network requests or promotion performed. This is the saved staging result, not a current source or runtime check.')
     return 0
@@ -3270,7 +3299,14 @@ def stage_base(args, base, env):
         additions=getattr(args,'add_package',())
         package_names = None
         package_set = getattr(args, 'package_set', None)
-        if package_set is not None:
+        if getattr(args, 'from_history', False):
+            package_names = sorted(inferred_package_names(before, intent['explicit_requests']))
+            if not package_names:
+                raise RuntimeError('No installed Conda package records to infer required packages from')
+            summary['package_set'] = {'format':'installed dependencies and Conda history',
+                                      'path':str(base/'conda-meta'), 'names':package_names}
+            summary['package_policy'] = 'retain explicit history requests, installed top-level packages, mpi4py when present, and security packages'
+        elif package_set is not None:
             package_set = package_set.expanduser()
             packages, package_set_info = load_package_baseline(package_set, yaml_prefix=base)
             if not packages:
@@ -3987,7 +4023,7 @@ def private_write(path, text):
         if os.path.exists(temporary):os.unlink(temporary)
 
 
-def report_automatic_review(directory):
+def report_automatic_review(directory, verbose=False):
     review=json.loads((directory/'review.json').read_text())
     print('SAVED AUTOMATIC REVIEW: '+review['status']+' | base: '+review['base'])
     if review.get('kind')=='maintenance':
@@ -3999,7 +4035,7 @@ def report_automatic_review(directory):
         print('Private candidate: '+review['stage'])
     if review.get('issue'):print('Issue: '+review['issue'])
     if review['status']=='failed' and (directory/'stage/stage-summary.json').is_file():
-        report_stage_existing(directory/'stage')
+        report_stage_existing(directory/'stage', verbose)
     print('Saved preparation only; this does not establish that apply completed. No changes or network requests made.')
     return 0 if review['status']=='ready' else 2
 
@@ -4027,6 +4063,7 @@ def approval_options(args):
             'add_package':sorted(set(getattr(args,'add_package',()))),
             'python_series':args.python_series,
             'package_set':str(args.package_set.expanduser().resolve()) if args.package_set else None,
+            'from_history':args.from_history, 'stage_skip':sorted(set(args.stage_skip)),
             'ca_bundle':str(args.ca_bundle.expanduser().resolve()) if args.ca_bundle else None,
             'extra_ca':[str(p.expanduser().resolve()) for p in args.extra_ca],
             'chains_dir':str(args.chains_dir.expanduser().resolve()) if args.chains_dir else None}
@@ -4123,7 +4160,7 @@ def automatic_promotion(args):
                 snapshot=approval_snapshot(base,args)
                 print('Loaded Miniforge: '+str(base)+'\nNew private review: '+str(root),flush=True)
                 print('Full package refresh: staging and promotion preview run automatically; no old stage needed.',flush=True)
-                stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.stage_skip=[];stage_args.log_dir=None
+                stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.log_dir=None
                 result=stage_base(stage_args,base,env)
                 if result:raise RuntimeError('Automatic private staging failed; inspect '+str(stage_args.stage))
                 result=main(promotion_arguments(base,stage_args.stage,root/'preview',args))
@@ -4180,7 +4217,10 @@ def main(argv=None):
                     help='Base Python series for --stage or --promote. New reviews default to 3.12. Specify --python 3.15 to select 3.15. Apply uses the saved choice.')
     ap.add_argument('--package-set',type=Path,metavar='FILE',
                     help='Review using package names from original Conda YAML/text or a saved inventory. Conda resolves versions and dependencies.')
-    ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',help='Omit this application request from --stage; repeatable; dependencies may still require it')
+    ap.add_argument('--from-history',action='store_true',
+                    help='Review using installed package records and Conda history. No package-list file is needed.')
+    ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',
+                    help='Release a package request in --stage or automatic --promote --from-history. Dependencies may still require it.')
     ap.add_argument('--add-package',action='append',default=[],metavar='PACKAGE',help='Require an additional Conda package in --stage or automatic --promote; repeatable; included in the saved review')
     ap.add_argument('--promote','--approve',nargs='?',const=True,type=Path,metavar='OPTIONAL_STAGE_DIR',help='Without a path, automatically prepare/save a new review for the loaded base; add --apply to use its latest saved review. An explicit stage path still works')
     ap.add_argument('--check-permissions',action='store_true',help='Read-only complete known-path permission preflight with private owner-grouped reports; may combine with --promote to inspect candidate paths')
@@ -4208,6 +4248,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.package_set and (args.apply or args.stage_skip or not (args.stage or args.promote is True)):
         ap.error('--package-set requires --stage or a new automatic --promote review')
+    if args.from_history and (args.package_set or args.apply or not (args.stage or args.promote is True)):
+        ap.error('--from-history requires --stage or a new automatic --promote review without --package-set')
+    if args.stage_skip and any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in args.stage_skip):
+        ap.error('--stage-skip takes package names only')
     if args.python_series and not (args.stage or args.promote):
         ap.error('--python requires --stage or --promote')
     if args.compare_baseline or args.compare_spec:
@@ -4228,7 +4272,7 @@ def main(argv=None):
         if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in args.add_package):ap.error('--add-package takes package names only')
         if set(args.add_package)&set(args.stage_skip):ap.error('Cannot both add and omit the same package')
     if args.promote is True:
-        if args.stage or args.stage_skip or args.report or args.diagnose or args.inspect_trust or args.trust_only or args.merge_system_ca or args.all_envs or args.only or args.include or args.exclude or args.scan_root or args.upgrade_conda or args.check_permissions or args.check_curl or args.repair_curl or args.permissions_only or args.verify_user or args.export_changes or args.changes_output or args.curl_url or args.diagnostic_timeout is not None:
+        if args.stage or (args.stage_skip and not args.from_history) or args.report or args.diagnose or args.inspect_trust or args.trust_only or args.merge_system_ca or args.all_envs or args.only or args.include or args.exclude or args.scan_root or args.upgrade_conda or args.check_permissions or args.check_curl or args.repair_curl or args.permissions_only or args.verify_user or args.export_changes or args.changes_output or args.curl_url or args.diagnostic_timeout is not None:
             ap.error('Automatic --promote prepares/applies the loaded base only; diagnostic commands remain separate')
         if os.geteuid()==0:ap.error('Run as the maintenance account, not root')
         return automatic_promotion(args)
@@ -4275,7 +4319,6 @@ def main(argv=None):
     if args.stage:
         if args.apply or args.promote or args.report or args.diagnose or args.inspect_trust or args.trust_only or args.all_envs or args.only or args.include or args.exclude or args.scan_root or args.log_dir or args.chains_dir or args.upgrade_conda or args.diagnostic_timeout is not None:
             ap.error('--stage cannot be combined with apply/report/diagnose/trust or other-environment modes; logs stay in the new private stage directory')
-        if any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in args.stage_skip):ap.error('--stage-skip takes package names only')
         if os.geteuid()==0:ap.error('Run staging as your normal account, not root')
         env=safe_environment();env['PYTHONDONTWRITEBYTECODE']='1'
         return stage_base(args,find_base(args.miniforge,env),env)
