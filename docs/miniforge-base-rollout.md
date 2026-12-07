@@ -1,6 +1,6 @@
 # Miniforge base rollout: team handoff
 
-Use the [short two-step README](miniforge-base-handoff.md) with revision 48 or newer.
+Use the [short two-step README](miniforge-base-handoff.md) with revision 49 or newer.
 Copy the updated script and README together; no repository checkout is needed on
 the target system. Load the intended site/compiler and Miniforge module first.
 
@@ -15,7 +15,7 @@ Review the first command's planned changes and require **Review READY** before
 running the second. No old stage path, separate staging command, or preliminary
 package update is needed. `--approve` is an alias for `--promote`.
 
-Use revision 48 on every system, including installations that ran an earlier
+Use revision 49 on every system, including installations that ran an earlier
 rollout. Start with a fresh review. Supported choices are 3.11 through 3.15,
 with 3.12 as the default. To approve Python 3.15, start the review with
 `--promote --python 3.15`, including on a base that already runs 3.15.
@@ -32,7 +32,7 @@ have the compatible packages in its approved channels or offline mirror. Resolve
 any reported conflicts before applying. For tools previously installed with pip,
 review their compatibility with the chosen Python series separately.
 
-Every new review stages a full compatible refresh, including packages previously
+By default, each review stages a full compatible refresh, including packages previously
 installed as dependencies. Existing package names are required unless explicitly
 omitted or replaced by a documented migration; their old versions/builds are not
 frozen. A conflicting or unavailable requirement stops review rather than silently
@@ -234,8 +234,8 @@ directory, along with their source commit record. No repository checkout is kept
   git -C "$cse_fetch_dir/repo" show HEAD:docs/miniforge-base-handoff.md \
     > "$cse_fetch_dir/README.md"
   cse_version="$(python3 "$cse_fetch_dir/patch_miniforge_trust.py" --version)"
-  if ! test "${cse_version##* }" -ge 48; then
-    echo "Expected Miniforge script revision 48 or newer. Fetched $cse_version." >&2
+  if ! test "${cse_version##* }" -ge 49; then
+    echo "Expected Miniforge script revision 49 or newer. Fetched $cse_version." >&2
     exit 1
   fi
   git -C "$cse_fetch_dir/repo" rev-parse HEAD > "$cse_fetch_dir/patch_miniforge_trust.commit"
@@ -257,7 +257,7 @@ Start with a fresh shell when switching between GCC and Intel setups so old
 activation/export settings do not select the previous installation or CA file.
 
 ```bash
-python3 patch_miniforge_trust.py --version  # revision 48 or newer
+python3 patch_miniforge_trust.py --version  # revision 49 or newer
 python3 patch_miniforge_trust.py --base-guide
 ```
 
@@ -270,6 +270,28 @@ Private staging needs read access to base and write access in your home. Shared
 promotion and native PEM maintenance require the maintenance account's effective
 access and membership in the exact `cse` group. Do not run as root. Normal user
 verification needs no maintenance write access or `cse` membership.
+
+**If changing Python series fails to solve.** The default review requests every
+package name from the current base. To return from 3.15 to 3.14 using an
+explicit set of required packages, run a fresh review:
+
+```bash
+python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
+```
+
+Use the original Conda YAML, a text list of required Conda packages, or a saved
+`source-packages.json` or `000-before-packages.json` from before the 3.15 update.
+The file supplies package names. Conda chooses versions, builds, and
+dependencies for 3.14 from the configured channels. Include every application
+users still need. Add a missing requirement with `--add-package PACKAGE`.
+Check the **Packages removed from the shared base if applied** line in
+`stage/review.md` before applying. The normal apply command uses the saved plan.
+
+For the previous failure, use
+`python3 patch_miniforge_trust.py --report /path/to/failed-review`
+with the printed review directory. The saved stage report points to the
+`stage/command-*.json` file for the dry run. Its `stdout` and `stderr` contain the
+complete solver message.
 
 ## Optional inspection and troubleshooting
 

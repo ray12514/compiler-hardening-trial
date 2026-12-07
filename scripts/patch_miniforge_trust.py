@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CSE Miniforge certificate maintenance, revision 48 (2026-12-07).
+"""CSE Miniforge certificate maintenance, revision 49 (2026-12-07).
 
 Python 3.8+, standard library for maintenance. YAML comparison reuses an existing
 ruamel.yaml/PyYAML parser, locally or in the selected Miniforge. Run maintenance
@@ -254,8 +254,8 @@ BASE_PYTHON_MINIMUMS = {
     '3.15': '3.15.2',
 }
 DEFAULT_BASE_PYTHON = '3.12'
-SCRIPT_REVISION = 48
-BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 48)
+SCRIPT_REVISION = 49
+BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 49)
 
 Use the updated standalone script. Load the intended site/compiler and Miniforge
 module. Run as the maintenance account (cse group), never root. No old stage path,
@@ -273,6 +273,11 @@ Miniforge replacement or preliminary package update is needed.
    Review changes and require
    Review READY. Missing packages may be explicitly requested with, for example,
    --promote --add-package mpi4py; that addition is saved in the review.
+   If moving from 3.15 to 3.14 fails to solve, start a new review with the original
+   application list or a saved inventory from before the 3.15 update:
+   python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
+   Review changes and removals in stage/review.md. For a failed review, use
+   --report with its printed directory to find the complete solver command log.
 
 2. Apply that saved review:
    python3 patch_miniforge_trust.py --promote --apply
@@ -2852,10 +2857,21 @@ def load_promotion(directory, base, holds=None, python_series=None):
         if differences:raise RuntimeError('Staged candidate changed after review: '+', '.join(differences))
     before=records(base)
     repeat=installed_promotion(before,packages)
+    if 'package_set' in summary:
+        repeat = not promotion_differences(before, packages)
     if not repeat:
-        retained=set(base_package_intent(before,ignore_pins=True)['roots'])-set(summary.get('omitted_requests',()))
+        intent = base_package_intent(before, ignore_pins=True)
+        if 'package_set' in summary:
+            retained, _, _ = stage_requests(before, intent, (), target,
+                added=summary.get('added_requests', ()), python_series=reviewed_series,
+                package_names=summary['package_set']['names'])
+        else:
+            retained = set(intent['roots']) - set(summary.get('omitted_requests', ()))
         missing=retained-set(packages)
-        if missing:raise RuntimeError('Reviewed candidate omits installed packages without an explicit omission or documented replacement: '+', '.join(sorted(missing))+'; prepare a new stage and review')
+        if missing:
+            expected_names = ('required packages from the chosen package set' if 'package_set' in summary else
+                              'installed packages without an explicit omission or documented replacement')
+            raise RuntimeError('Reviewed candidate omits '+expected_names+': '+', '.join(sorted(missing))+'; prepare a new stage and review')
     if not repeat and stage_source_state(base)!=summary['source_state_after']:
         raise RuntimeError('Base package/control metadata changed since staging; stage and review this system again')
     if not repeat and not {'curl','libcurl'}<=set(packages):
@@ -2924,16 +2940,26 @@ def stage_source_state(base, meta=None):
     return {'packages':hashlib.sha256(json.dumps(meta,sort_keys=True).encode()).hexdigest(),'controls':controls}
 
 
-def stage_requests(meta, intent, skipped, conda_minimum, added=(), python_series=DEFAULT_BASE_PYTHON):
+def stage_requests(meta, intent, skipped, conda_minimum, added=(), python_series=DEFAULT_BASE_PYTHON, package_names=None):
     protected=set(MINIMUM)|{'conda','python','conda-libmamba-solver','curl'}
     unknown=set(skipped)-set(meta)-set(intent['roots'])
     if unknown-protected:raise RuntimeError('Unknown --stage-skip package(s): '+', '.join(sorted(unknown-protected)))
     if set(skipped)&protected:raise RuntimeError('Cannot omit required Conda/Python/security packages: '+', '.join(sorted(set(skipped)&protected)))
     omitted=set(skipped)
     if omitted & set(added):raise RuntimeError('Cannot both add and omit packages: '+', '.join(sorted(omitted & set(added))))
+    roots = set(intent['roots']) if package_names is None else set(package_names)
+    roots.update(added)
     for migration in intent['replacements']:
-        if migration['name'] in omitted:omitted.update(migration['replacements'])
-    roots=(set(intent['roots'])|set(added)|{'conda','python','conda-libmamba-solver','curl'})-omitted
+        old = migration['name']
+        if old in omitted:
+            omitted.update(migration['replacements'])
+        if old in roots:
+            roots.remove(old)
+            roots.update(migration['replacements'])
+    roots.update({'conda', 'python', 'conda-libmamba-solver', 'curl'})
+    if package_names is not None:
+        roots.update((set(meta) & set(MINIMUM)) | {'pip', 'certifi', 'ca-certificates'})
+    roots.difference_update(omitted)
     specs=[base_package_spec(n, conda_minimum, python_series) for n in sorted(roots)]
     return roots,specs,omitted
 
@@ -3085,6 +3111,11 @@ def write_stage_report(root, summary, before, after):
            'Version changes show the actual before/after values; they do not assert that every change is an upgrade.',
            'Not-selected dependencies are not findings of deprecation or unavailability.','']
     if summary.get('omitted_requests'):lines+=['Explicitly omitted requests: '+', '.join(summary['omitted_requests']), '']
+    if 'package_set' in summary:
+        lines += ['Requested package set: `'+escape(summary['package_set']['path'])+'`.','']
+        if summary['status']=='ready-for-review':
+            removed = sorted(set(before)-set(after))
+            lines += ['Packages removed from the shared base if applied: '+(', '.join(removed) or 'none')+'.','']
     if summary.get('non_conda_tools'):
         lines+=['Runtime tools outside the source Conda inventory (not automatically recreated): '+
                 ', '.join('%s=%s'%item for item in sorted(summary['non_conda_tools'].items())), '']
@@ -3119,7 +3150,10 @@ def report_stage_existing(root, verbose=False):
         if row['status']=='unchanged' and not verbose:continue
         print('  %s | %s=%s -> %s=%s | %s | %s'%(row['package'],row['before_version'] or 'absent',row['before_build'],
               row['after_version'] or 'absent',row['after_build'],row['status'],row['note']))
-    for issue in summary['issues']:print('  Issue: '+issue)
+    for issue in summary['issues']:print('  Issue: '+redact_verification(issue))
+    for command in summary.get('commands', ()):
+        if command['phase']=='solve fresh candidate (dry run)' and summary['status']=='solve-failed':
+            print('  Complete solver output (stdout/stderr): '+str(root/command['file']))
     print('Full review: '+str(root/'review.md'))
     print('No updates, network requests or promotion performed. This is the saved staging result, not a current source or runtime check.')
     return 0
@@ -3234,7 +3268,21 @@ def stage_base(args, base, env):
         target=select_conda_target(base,before,search_origins,config,args.offline,
             lambda command:run(command[1:],'find newest stable Conda'),root,summary,say,candidate_prefix=candidate)
         additions=getattr(args,'add_package',())
-        requested,specs,omitted=stage_requests(before,intent,args.stage_skip,target,added=additions,python_series=python_series)
+        package_names = None
+        package_set = getattr(args, 'package_set', None)
+        if package_set is not None:
+            package_set = package_set.expanduser()
+            packages, package_set_info = load_package_baseline(package_set, yaml_prefix=base)
+            if not packages:
+                raise RuntimeError('Package set has no Conda package names')
+            package_names = sorted(packages)
+            summary['package_set'] = dict(package_set_info, path=str(package_set.resolve()), names=package_names)
+            summary['package_policy'] = 'require names from the chosen package set and security packages; resolve compatible dependencies'
+        requested,specs,omitted=stage_requests(before,intent,args.stage_skip,target,added=additions,
+                                              python_series=python_series,package_names=package_names)
+        if package_names is not None:
+            summary['solver_managed_requests'] = sorted(set(before)-requested)
+            say('Package set: %d required package names. Review all removals before applying.' % len(requested))
         say('Base Python request: ' + python_request)
         summary.update(requested_roots=sorted(requested),omitted_requests=sorted(omitted),added_requests=sorted(set(additions)))
         (root/'candidate-requests.txt').write_text('\n'.join(specs)+'\n')
@@ -3950,6 +3998,8 @@ def report_automatic_review(directory):
         print('Base Python series: '+review['options'].get('python_series', DEFAULT_BASE_PYTHON))
         print('Private candidate: '+review['stage'])
     if review.get('issue'):print('Issue: '+review['issue'])
+    if review['status']=='failed' and (directory/'stage/stage-summary.json').is_file():
+        report_stage_existing(directory/'stage')
     print('Saved preparation only; this does not establish that apply completed. No changes or network requests made.')
     return 0 if review['status']=='ready' else 2
 
@@ -3976,6 +4026,7 @@ def approval_options(args):
     return {'offline':args.offline,'channel':args.channel,
             'add_package':sorted(set(getattr(args,'add_package',()))),
             'python_series':args.python_series,
+            'package_set':str(args.package_set.expanduser().resolve()) if args.package_set else None,
             'ca_bundle':str(args.ca_bundle.expanduser().resolve()) if args.ca_bundle else None,
             'extra_ca':[str(p.expanduser().resolve()) for p in args.extra_ca],
             'chains_dir':str(args.chains_dir.expanduser().resolve()) if args.chains_dir else None}
@@ -4127,6 +4178,8 @@ def main(argv=None):
     ap.add_argument('--stage',type=Path,metavar='NEW_PRIVATE_DIR',help='Solve and install a fresh private base candidate with comparison reports; source base stays read only; no --apply needed')
     ap.add_argument('--python',dest='python_series',choices=tuple(BASE_PYTHON_MINIMUMS),
                     help='Base Python series for --stage or --promote. New reviews default to 3.12. Specify --python 3.15 to select 3.15. Apply uses the saved choice.')
+    ap.add_argument('--package-set',type=Path,metavar='FILE',
+                    help='Review using package names from original Conda YAML/text or a saved inventory. Conda resolves versions and dependencies.')
     ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',help='Omit this application request from --stage; repeatable; dependencies may still require it')
     ap.add_argument('--add-package',action='append',default=[],metavar='PACKAGE',help='Require an additional Conda package in --stage or automatic --promote; repeatable; included in the saved review')
     ap.add_argument('--promote','--approve',nargs='?',const=True,type=Path,metavar='OPTIONAL_STAGE_DIR',help='Without a path, automatically prepare/save a new review for the loaded base; add --apply to use its latest saved review. An explicit stage path still works')
@@ -4153,6 +4206,8 @@ def main(argv=None):
     ap.add_argument('--chains-dir',type=Path,help='Approved local incident chain directory; no downloads')
     ap.add_argument('--log-dir',type=Path)
     args = ap.parse_args(argv)
+    if args.package_set and (args.apply or args.stage_skip or not (args.stage or args.promote is True)):
+        ap.error('--package-set requires --stage or a new automatic --promote review')
     if args.python_series and not (args.stage or args.promote):
         ap.error('--python requires --stage or --promote')
     if args.compare_baseline or args.compare_spec:

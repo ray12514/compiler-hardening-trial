@@ -27,6 +27,7 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.home=self.root/'home';self.home.mkdir();self.calls=[];self.permission_checks=[];self.fail_preview=False
   self.changed_execution_hash=False
   self.target_series=m.DEFAULT_BASE_PYTHON
+  self.incompatible_package=None
   self.stack=contextlib.ExitStack();self.addCleanup(self.stack.close)
   self.stack.enter_context(patch.object(m.Path,'home',return_value=self.home))
   self.stack.enter_context(patch.object(m,'maintenance_gid',return_value=os.getegid()))
@@ -48,6 +49,9 @@ class AutomaticPromotionTests(unittest.TestCase):
                  python=dict(self.installed['python'],version=m.BASE_PYTHON_MINIMUMS[self.target_series],build='cp'+abi))
   if any(value=='mpi4py' or value.startswith('mpi4py=') or '::mpi4py=' in value for value in values):
    candidate['mpi4py']=dict(self.installed['numpy'],name='mpi4py',version='4.1.0')
+  if self.incompatible_package:
+   candidate.pop(self.incompatible_package,None)
+   candidate['libboost-python']=dict(self.installed['numpy'],name='libboost-python',version='1.88.0',build='py'+abi)
   if program==m.CURL_PROBE:data={'version':'8.23.0','loaded_libcurl':'8.23.0','selected_on_path':str(runtime/'bin/curl')}
   elif program==m.CURL_HTTPS_PROBE:data={'http_status':'200'}
   elif program==m.AUDIT:data={'python':list(m.version(m.records(runtime)['python']['version'])),'packages':{'pip':m.MINIMUM['pip'],'certifi':m.MINIMUM['certifi']},'bundles':{}}
@@ -58,6 +62,10 @@ class AutomaticPromotionTests(unittest.TestCase):
   elif values[:1]==['info']:data={'platform':'linux-64'}
   elif '--dry-run' in values:
    if self.fail_preview:return subprocess.CompletedProcess(argv,1,'','review solve failed')
+   if self.incompatible_package and values[:1]==['create'] and self.incompatible_package in values:
+    detail={'success':False,'exception_name':'LibMambaUnsatisfiableError',
+            'message':'Could not solve for the environment: '+self.incompatible_package+' requires Python 3.15'}
+    return subprocess.CompletedProcess(argv,1,json.dumps(detail),'')
    data={'success':True,'actions':{'LINK':list(candidate.values()),'UNLINK':list(self.installed.values()) if values[:1]==['install'] else []}}
   elif values[:1]==['create']:
    target=Path(values[values.index('-p')+1]);self.save(target,candidate)
@@ -140,6 +148,38 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.assertEqual(self.installed['python']['version'],'3.14.10')
   self.assertEqual(self.installed['numpy']['build'],'py314')
   self.assertFalse(m.blocked_pem_entries((self.base/'ssl/cacert.pem').read_text()))
+
+ def test_314_review_can_use_pre_315_package_set_and_drop_unneeded_dependencies(self):
+  self.target_series='3.14'
+  self.incompatible_package='python315-only-library'
+  self.installed['python'].update(version='3.15.2',build='cp315')
+  package_set=self.root/'before-315.json'
+  baseline=dict(self.installed)
+  baseline['python']=dict(baseline['python'],version='3.14.10',build='cp314')
+  package_set.write_text(json.dumps(baseline))
+  self.installed[self.incompatible_package]=dict(self.installed['numpy'],name=self.incompatible_package,version='1')
+  self.save(self.base,self.installed)
+
+  result,output=self.command('--promote','--python','3.14')
+  self.assertEqual(result,2,output)
+  self.assertIn('Could not solve for the environment',output)
+  self.assertIn(self.incompatible_package,self.installed)
+
+  result,output=self.command('--promote','--python','3.14','--package-set',str(package_set))
+  self.assertEqual(result,0,output)
+  review_dir=self.review_root()
+  stage=json.loads((review_dir/'stage/stage-summary.json').read_text())
+  self.assertIn(self.incompatible_package,stage['solver_managed_requests'])
+  self.assertIn('numpy',stage['requested_roots'])
+  review=(review_dir/'stage/review.md').read_text()
+  self.assertIn('Packages removed from the shared base if applied',review)
+  self.assertIn(self.incompatible_package,self.installed)
+  package_set.unlink()  # Apply has an exact saved review and should not reread the file.
+  result,output=self.command('--promote','--apply')
+  self.assertEqual(result,0,output)
+  self.assertEqual(self.installed['python']['version'],'3.14.10')
+  self.assertNotIn(self.incompatible_package,self.installed)
+  self.assertEqual(self.installed['libboost-python']['build'],'py314')
 
  def test_python_315_requires_explicit_review_and_is_saved_for_apply(self):
   self.target_series='3.15'

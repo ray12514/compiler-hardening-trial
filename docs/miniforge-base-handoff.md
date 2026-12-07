@@ -2,7 +2,7 @@
 
 Copy `patch_miniforge_trust.py` and this `README.md` together from the shared
 handoff folder. This directory only needs those two files. Confirm the script
-prints revision 48 or newer with `python3 patch_miniforge_trust.py --version`.
+prints revision 49 or newer with `python3 patch_miniforge_trust.py --version`.
 Contact Ravon directly for a fresh copy or the detailed retrieval guide.
 Load the intended site/compiler and Miniforge module. Run with Python 3.8+ as the
 maintenance account (`cse` group), not root. The existing Miniforge installation
@@ -23,12 +23,12 @@ The script stages the review in a new private directory. Conda selects a stable
 patch within the chosen series, at or above the eMudhra fix minimum (3.11.18,
 3.12.16, 3.13.18, 3.14.10, or 3.15.2). Check the selected Python version and
 dependent changes in `comparison.csv`.
-Every installed Conda package name is retained, including former dependencies
+By default, every installed Conda package name is retained, including former dependencies
 such as `mpi4py`, unless explicitly omitted or replaced by a documented migration.
 Package versions/builds may change together. Conflicts stop the review; packages
 are not silently dropped. Every new review refreshes packages, even after an
 earlier rollout. No old stage directory is needed.
-Run a fresh review with revision 48 and require **Review READY** before continuing.
+Run a fresh review with revision 49 and require **Review READY** before continuing.
 The review checks the candidate's running Python against its package record.
 
 **2. Apply that review.**
@@ -52,6 +52,28 @@ Each review/apply gets a new directory; existing records are preserved. Optional
 If the base or CA sources changed after review, rerun step 1, then step 2.
 Use the normal maintenance window/recovery arrangements and stop concurrent base
 updates/jobs before applying. Repeat for each distinct GCC/Intel installation.
+
+**If changing Python series fails to solve.** The default review requests every
+package name from the current base. To return from 3.15 to 3.14 using an
+explicit set of required packages, run a fresh review:
+
+```bash
+python3 patch_miniforge_trust.py --promote --python 3.14 --package-set /path/to/original-environment.yml
+```
+
+Use the original Conda YAML, a text list of required Conda packages, or a saved
+`source-packages.json` or `000-before-packages.json` from before the 3.15 update.
+The file supplies package names. Conda chooses versions, builds, and
+dependencies for 3.14 from the configured channels. Include every application
+users still need. Add a missing requirement with `--add-package PACKAGE`.
+Check the **Packages removed from the shared base if applied** line in
+`stage/review.md` before applying. The normal apply command uses the saved plan.
+
+For the previous failure, use
+`python3 patch_miniforge_trust.py --report /path/to/failed-review`
+with the printed review directory. The saved stage report points to the
+`stage/command-*.json` file for the dry run. Its `stdout` and `stderr` contain the
+complete solver message.
 
 **Find what was installed before an earlier update.** Run as the account that
 performed that update:
@@ -183,7 +205,7 @@ Miniforge setup and run as the account that owns the affected files. Confirm the
 printed `Base` path matches that installation before applying:
 
 ```bash
-python3 patch_miniforge_trust.py --version  # require revision 48 or newer
+python3 patch_miniforge_trust.py --version  # require revision 49 or newer
 python3 patch_miniforge_trust.py --permissions-only
 python3 patch_miniforge_trust.py --permissions-only --apply
 ```
