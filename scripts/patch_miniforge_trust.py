@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CSE Miniforge certificate maintenance, revision 50 (2026-12-07).
+"""CSE Miniforge certificate maintenance, revision 51 (2026-12-07).
 
 Python 3.8+, standard library for maintenance. YAML comparison reuses an existing
 ruamel.yaml/PyYAML parser, locally or in the selected Miniforge. Run maintenance
@@ -254,8 +254,8 @@ BASE_PYTHON_MINIMUMS = {
     '3.15': '3.15.2',
 }
 DEFAULT_BASE_PYTHON = '3.12'
-SCRIPT_REVISION = 50
-BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 50)
+SCRIPT_REVISION = 51
+BASE_ROLLOUT_GUIDE = """CSE MINIFORGE: TWO-STEP BASE ROLLOUT (revision 51)
 
 Use the updated standalone script. Load the intended site/compiler and Miniforge
 module. Run as the maintenance account (cse group), never root. No old stage path,
@@ -273,11 +273,11 @@ Miniforge replacement or preliminary package update is needed.
    Review changes and require
    Review READY. Missing packages may be explicitly requested with, for example,
    --promote --add-package mpi4py; that addition is saved in the review.
-   If moving from 3.15 to 3.14 fails and no package list is available, run:
-   python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
-   This uses Conda history and the installed dependency records. Check required
-   names and removals in stage/review.md. With an original application list or a
-   pre-update inventory, use --package-set FILE instead of --from-history.
+   To move from 3.15 to 3.14 in one command without an old package list, run:
+   python3 patch_miniforge_trust.py --promote --python 3.14 --from-installed --apply
+   This uses the installed dependency records and any available Conda history.
+   Omit --apply to see the proposed changes and removals first. With an original
+   application list or a pre-update inventory, use --package-set FILE for review.
    Use --report REVIEW_DIR --verbose to read the complete saved solver output.
 
 2. Apply that saved review:
@@ -4108,10 +4108,14 @@ def reviewed_plan_packages(before, plan):
 
 
 def automatic_promotion(args):
-    """Prepare a unique private review, or apply exactly the last saved review."""
+    """Prepare or apply an exact plan. Installed-package mode can do both under one lock."""
     maintenance_gid();env=safe_environment();env['PYTHONDONTWRITEBYTECODE']='1'
     base=find_base(args.miniforge,env)
     if not maintainable(base):raise RuntimeError('No maintenance access to the loaded Miniforge base')
+    apply_now = args.apply and args.from_history
+    if apply_now and not (base/'conda-meta/history').is_file():
+        raise RuntimeError('Missing Conda environment marker '+str(base/'conda-meta/history')+
+                           '; restore it from a backup of this installation before updating')
     parent=approval_scope(base)
     if parent==base or base in parent.parents:raise RuntimeError('Default review location is inside the loaded base')
     parent.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -4120,64 +4124,69 @@ def automatic_promotion(args):
         with (parent/'workflow.lock').open('a') as lock:
             os.fchmod(lock.fileno(),0o600);fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
             pointer=parent/'latest.json'
-            if args.apply:
-                if not pointer.is_file():raise RuntimeError('No saved review for this loaded installation; run --promote first')
-                latest=json.loads(pointer.read_text())
-                if latest.get('status')!='ready':raise RuntimeError('Latest review is not ready (or was already applied); run --promote again')
-                root=Path(latest['directory']);file=root/'review.json'
-                if hashlib.sha256(file.read_bytes()).hexdigest()!=latest.get('sha256'):
-                    raise RuntimeError('Saved review changed after preparation; run --promote again')
-                review=json.loads(file.read_text())
-                if review['base']!=str(base) or review['script_revision']!=SCRIPT_REVISION:
-                    raise RuntimeError('Saved review belongs to a different installation/script; run --promote again')
-                restore_approval_options(args,review['options'])
-                if approval_snapshot(base,args)!=review['source_snapshot']:
-                    raise RuntimeError('Installation or CA sources changed since review; run --promote again')
-                logroot=new_review_directory(base,root,args.log_dir,prefix='apply-')
-                print('Applying saved review: '+str(root)+' | Python '+args.python_series,flush=True)
-                if review['kind']=='stage':
-                    stage=Path(review['stage'])
-                    if any(hashlib.sha256((stage/name).read_bytes()).hexdigest()!=digest for name,digest in review['stage_files_sha256'].items()):
-                        raise RuntimeError('Saved staged plan changed after review; run --promote again')
-                    result=main(promotion_arguments(base,Path(review['stage']),logroot/'promotion',args,apply=True))
-                else:
-                    audit=permission_audit(base,logroot/'preflight')
-                    if audit['summary']['promotion_blocking_path_count']:return 2
-                    promotion=review['promotion'];promotion=dict(promotion,root=root)
-                    run_args=argparse.Namespace(**vars(args));run_args.log_dir=logroot/'promotion'
-                    result=repair_curl(run_args,base,env,promotion=promotion,reviewed=review)
-                private_write(logroot/'result.json',json.dumps({'review':str(root),'exit_code':result},indent=2))
-                # A failed/partial apply is never silently reused against changed state.
-                private_write(pointer,json.dumps({'directory':str(root),'status':'applied' if result==0 else 'apply-failed'},indent=2))
-                print('Apply logs: '+str(logroot),flush=True)
-                return result
-            root=new_review_directory(base,parent,args.log_dir)
-            private_write(pointer,json.dumps({'directory':str(root),'status':'preparing'},indent=2))
-            args.python_series = args.python_series or DEFAULT_BASE_PYTHON
-            review={'script_revision':SCRIPT_REVISION,'base':str(base),'options':approval_options(args),'status':'preparing'}
-            result=2
-            try:
-                snapshot=approval_snapshot(base,args)
-                print('Loaded Miniforge: '+str(base)+'\nNew private review: '+str(root),flush=True)
-                print('Full package refresh: staging and promotion preview run automatically; no old stage needed.',flush=True)
-                stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.log_dir=None
-                result=stage_base(stage_args,base,env)
-                if result:raise RuntimeError('Automatic private staging failed; inspect '+str(stage_args.stage))
-                result=main(promotion_arguments(base,stage_args.stage,root/'preview',args))
-                if result:raise RuntimeError('Automatic promotion preview failed; inspect '+str(root/'preview'))
-                stage_files={name:hashlib.sha256((stage_args.stage/name).read_bytes()).hexdigest() for name in ('candidate-packages.json','candidate-plan.json','stage-summary.json')}
-                review.update(kind='stage',stage=str(stage_args.stage),stage_files_sha256=stage_files)
-                if approval_snapshot(base,args)!=snapshot:raise RuntimeError('Installation or CA sources changed during review; run --promote again')
-                review.update(status='ready',source_snapshot=snapshot)
-                result=0
-            except (Exception,KeyboardInterrupt) as exc:
-                review.update(status='failed',issue=redact_verification(str(exc)));result=2
-                print('Review failed: '+review['issue'],flush=True)
-            file=root/'review.json';private_write(file,json.dumps(review,indent=2))
-            private_write(pointer,json.dumps({'directory':str(root),'status':review['status'],'sha256':hashlib.sha256(file.read_bytes()).hexdigest()},indent=2))
-            if result==0:
-                print('Review READY: '+str(root)+'\nReview the planned changes above, then run: python3 patch_miniforge_trust.py --promote --apply',flush=True)
-            print('Existing review directories were preserved; no base changes were made during review.',flush=True)
+            if apply_now or not args.apply:
+                root=new_review_directory(base,parent,args.log_dir)
+                private_write(pointer,json.dumps({'directory':str(root),'status':'preparing'},indent=2))
+                args.python_series = args.python_series or DEFAULT_BASE_PYTHON
+                review={'script_revision':SCRIPT_REVISION,'base':str(base),'options':approval_options(args),'status':'preparing'}
+                result=2
+                try:
+                    snapshot=approval_snapshot(base,args)
+                    print('Loaded Miniforge: '+str(base)+'\nNew private review: '+str(root),flush=True)
+                    if apply_now:
+                        print('Solving and applying the compatible package set in one command.',flush=True)
+                    else:
+                        print('Full package refresh: staging and promotion preview run automatically; no old stage needed.',flush=True)
+                    stage_args=argparse.Namespace(**vars(args));stage_args.stage=root/'stage';stage_args.log_dir=None
+                    result=stage_base(stage_args,base,env)
+                    if result:raise RuntimeError('Automatic private staging failed; inspect '+str(stage_args.stage))
+                    if not apply_now:
+                        result=main(promotion_arguments(base,stage_args.stage,root/'preview',args))
+                        if result:raise RuntimeError('Automatic promotion preview failed; inspect '+str(root/'preview'))
+                    stage_files={name:hashlib.sha256((stage_args.stage/name).read_bytes()).hexdigest() for name in ('candidate-packages.json','candidate-plan.json','stage-summary.json')}
+                    review.update(kind='stage',stage=str(stage_args.stage),stage_files_sha256=stage_files)
+                    if approval_snapshot(base,args)!=snapshot:raise RuntimeError('Installation or CA sources changed during review; run --promote again')
+                    review.update(status='ready',source_snapshot=snapshot)
+                    result=0
+                except (Exception,KeyboardInterrupt) as exc:
+                    review.update(status='failed',issue=redact_verification(str(exc)));result=2
+                    print('Review failed: '+review['issue'],flush=True)
+                file=root/'review.json';private_write(file,json.dumps(review,indent=2))
+                private_write(pointer,json.dumps({'directory':str(root),'status':review['status'],'sha256':hashlib.sha256(file.read_bytes()).hexdigest()},indent=2))
+                if result==0 and not apply_now:
+                    print('Review READY: '+str(root)+'\nReview the planned changes above, then run: python3 patch_miniforge_trust.py --promote --apply',flush=True)
+                if result or not apply_now:
+                    print('Existing review directories were preserved; no base changes were made during review.',flush=True)
+                    return result
+            if not pointer.is_file():raise RuntimeError('No saved review for this loaded installation; run --promote first')
+            latest=json.loads(pointer.read_text())
+            if latest.get('status')!='ready':raise RuntimeError('Latest review is not ready (or was already applied); run --promote again')
+            root=Path(latest['directory']);file=root/'review.json'
+            if hashlib.sha256(file.read_bytes()).hexdigest()!=latest.get('sha256'):
+                raise RuntimeError('Saved review changed after preparation; run --promote again')
+            review=json.loads(file.read_text())
+            if review['base']!=str(base) or review['script_revision']!=SCRIPT_REVISION:
+                raise RuntimeError('Saved review belongs to a different installation/script; run --promote again')
+            restore_approval_options(args,review['options'])
+            if approval_snapshot(base,args)!=review['source_snapshot']:
+                raise RuntimeError('Installation or CA sources changed since review; run --promote again')
+            logroot=new_review_directory(base,root,None if apply_now else args.log_dir,prefix='apply-')
+            print('Applying saved review: '+str(root)+' | Python '+args.python_series,flush=True)
+            if review['kind']=='stage':
+                stage=Path(review['stage'])
+                if any(hashlib.sha256((stage/name).read_bytes()).hexdigest()!=digest for name,digest in review['stage_files_sha256'].items()):
+                    raise RuntimeError('Saved staged plan changed after review; run --promote again')
+                result=main(promotion_arguments(base,Path(review['stage']),logroot/'promotion',args,apply=True))
+            else:
+                audit=permission_audit(base,logroot/'preflight')
+                if audit['summary']['promotion_blocking_path_count']:return 2
+                promotion=review['promotion'];promotion=dict(promotion,root=root)
+                run_args=argparse.Namespace(**vars(args));run_args.log_dir=logroot/'promotion'
+                result=repair_curl(run_args,base,env,promotion=promotion,reviewed=review)
+            private_write(logroot/'result.json',json.dumps({'review':str(root),'exit_code':result},indent=2))
+            # A failed/partial apply is never silently reused against changed state.
+            private_write(pointer,json.dumps({'directory':str(root),'status':'applied' if result==0 else 'apply-failed'},indent=2))
+            print('Apply logs: '+str(logroot),flush=True)
             return result
     finally:os.umask(old_umask)
 
@@ -4217,10 +4226,10 @@ def main(argv=None):
                     help='Base Python series for --stage or --promote. New reviews default to 3.12. Specify --python 3.15 to select 3.15. Apply uses the saved choice.')
     ap.add_argument('--package-set',type=Path,metavar='FILE',
                     help='Review using package names from original Conda YAML/text or a saved inventory. Conda resolves versions and dependencies.')
-    ap.add_argument('--from-history',action='store_true',
-                    help='Review using installed package records and Conda history. No package-list file is needed.')
+    ap.add_argument('--from-installed','--from-history',dest='from_history',action='store_true',
+                    help='Use installed package records and any available history. Combine with --promote --apply to solve and apply in one command.')
     ap.add_argument('--stage-skip',action='append',default=[],metavar='PACKAGE',
-                    help='Release a package request in --stage or automatic --promote --from-history. Dependencies may still require it.')
+                    help='Release a package request in --stage or automatic --promote --from-installed. Dependencies may still require it.')
     ap.add_argument('--add-package',action='append',default=[],metavar='PACKAGE',help='Require an additional Conda package in --stage or automatic --promote; repeatable; included in the saved review')
     ap.add_argument('--promote','--approve',nargs='?',const=True,type=Path,metavar='OPTIONAL_STAGE_DIR',help='Without a path, automatically prepare/save a new review for the loaded base; add --apply to use its latest saved review. An explicit stage path still works')
     ap.add_argument('--check-permissions',action='store_true',help='Read-only complete known-path permission preflight with private owner-grouped reports; may combine with --promote to inspect candidate paths')
@@ -4248,8 +4257,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.package_set and (args.apply or args.stage_skip or not (args.stage or args.promote is True)):
         ap.error('--package-set requires --stage or a new automatic --promote review')
-    if args.from_history and (args.package_set or args.apply or not (args.stage or args.promote is True)):
-        ap.error('--from-history requires --stage or a new automatic --promote review without --package-set')
+    if args.from_history and (args.package_set or not (args.stage or args.promote is True)):
+        ap.error('--from-installed requires --stage or automatic --promote without --package-set')
     if args.stage_skip and any(not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*',name) for name in args.stage_skip):
         ap.error('--stage-skip takes package names only')
     if args.python_series and not (args.stage or args.promote):

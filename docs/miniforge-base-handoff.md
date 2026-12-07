@@ -2,7 +2,7 @@
 
 Copy `patch_miniforge_trust.py` and this `README.md` together from the shared
 handoff folder. This directory only needs those two files. Confirm the script
-prints revision 50 or newer with `python3 patch_miniforge_trust.py --version`.
+prints revision 51 or newer with `python3 patch_miniforge_trust.py --version`.
 Contact Ravon directly for a fresh copy or the detailed retrieval guide.
 Load the intended site/compiler and Miniforge module. Run with Python 3.8+ as the
 maintenance account (`cse` group), not root. The existing Miniforge installation
@@ -28,7 +28,7 @@ such as `mpi4py`, unless explicitly omitted or replaced by a documented migratio
 Package versions/builds may change together. Conflicts stop the review; packages
 are not silently dropped. Every new review refreshes packages, even after an
 earlier rollout. No old stage directory is needed.
-Run a fresh review with revision 50 and require **Review READY** before continuing.
+Run a fresh review with revision 51 and require **Review READY** before continuing.
 The review checks the candidate's running Python against its package record.
 
 **2. Apply that review.**
@@ -55,20 +55,23 @@ updates/jobs before applying. Repeat for each distinct GCC/Intel installation.
 
 ## If the Python 3.14 review cannot solve
 
-The default review requests every installed package name. If you lack the
-original YAML or a saved inventory, load the affected base and run:
+Load the affected Miniforge. If you need to move the shared base to Python
+3.14 and have no old package list, use this one command:
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
+python3 patch_miniforge_trust.py --promote --python 3.14 --from-installed --apply
 ```
 
-This keeps requests recorded in Conda history, installed top-level packages,
-`mpi4py` if present, and the core Python, Conda, curl and security packages.
-Conda chooses compatible library versions and builds. Inspect the required names
-and the **Packages removed from the shared base if applied** line in
-`stage/review.md`. History can miss a package used directly by your team.
-Use `--add-package PACKAGE` to require it, then review again. Apply uses the
-usual `--promote --apply` command.
+It uses the installed package records and any available Conda history. Old
+logs, a YAML file and history entries are optional. Conda still needs the
+`conda-meta/history` marker file in the base, even when it is empty. If the
+file itself is missing, restore it from a backup of that installation.
+
+The script solves, checks and applies a compatible set in one run. It keeps
+top-level packages, recorded requests, installed `mpi4py` and the core security
+packages. Conda may remove dependencies the selected packages no longer need.
+If a package is essential to your team, include it with `--add-package PACKAGE`.
+Omit `--apply` if you want to see the plan first.
 
 If the previous review failed, print the full saved solver output without
 rerunning the solve:
@@ -81,7 +84,7 @@ Use the printed review folder. Look for the package that requires a different
 Python series, ABI or library range and the parent package that requires it.
 A mention of Boost, LLVM or libxml in the output can be part of a dependency
 chain. If the actual blocker is a top-level request the team can drop, rerun
-the history review with `--stage-skip PACKAGE`. Conda can still include that
+the installed-package command with `--stage-skip PACKAGE`. Conda can still include that
 package when a retained application needs it. Use `--package-set FILE` instead
 when you have the original Conda request list or a suitable pre-update
 `source-packages.json` or `000-before-packages.json`. To find old snapshots,
@@ -218,7 +221,7 @@ Miniforge setup and run as the account that owns the affected files. Confirm the
 printed `Base` path matches that installation before applying:
 
 ```bash
-python3 patch_miniforge_trust.py --version  # require revision 50 or newer
+python3 patch_miniforge_trust.py --version  # require revision 51 or newer
 python3 patch_miniforge_trust.py --permissions-only
 python3 patch_miniforge_trust.py --permissions-only --apply
 ```

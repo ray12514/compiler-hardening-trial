@@ -1,6 +1,6 @@
 # Miniforge base rollout: team handoff
 
-Use the [short two-step README](miniforge-base-handoff.md) with revision 50 or newer.
+Use the [short two-step README](miniforge-base-handoff.md) with revision 51 or newer.
 Copy the updated script and README together; no repository checkout is needed on
 the target system. Load the intended site/compiler and Miniforge module first.
 
@@ -15,7 +15,7 @@ Review the first command's planned changes and require **Review READY** before
 running the second. No old stage path, separate staging command, or preliminary
 package update is needed. `--approve` is an alias for `--promote`.
 
-Use revision 50 on every system, including installations that ran an earlier
+Use revision 51 on every system, including installations that ran an earlier
 rollout. Start with a fresh review. Supported choices are 3.11 through 3.15,
 with 3.12 as the default. To approve Python 3.15, start the review with
 `--promote --python 3.15`, including on a base that already runs 3.15.
@@ -234,8 +234,8 @@ directory, along with their source commit record. No repository checkout is kept
   git -C "$cse_fetch_dir/repo" show HEAD:docs/miniforge-base-handoff.md \
     > "$cse_fetch_dir/README.md"
   cse_version="$(python3 "$cse_fetch_dir/patch_miniforge_trust.py" --version)"
-  if ! test "${cse_version##* }" -ge 50; then
-    echo "Expected Miniforge script revision 50 or newer. Fetched $cse_version." >&2
+  if ! test "${cse_version##* }" -ge 51; then
+    echo "Expected Miniforge script revision 51 or newer. Fetched $cse_version." >&2
     exit 1
   fi
   git -C "$cse_fetch_dir/repo" rev-parse HEAD > "$cse_fetch_dir/patch_miniforge_trust.commit"
@@ -257,7 +257,7 @@ Start with a fresh shell when switching between GCC and Intel setups so old
 activation/export settings do not select the previous installation or CA file.
 
 ```bash
-python3 patch_miniforge_trust.py --version  # revision 50 or newer
+python3 patch_miniforge_trust.py --version  # revision 51 or newer
 python3 patch_miniforge_trust.py --base-guide
 ```
 
@@ -273,20 +273,23 @@ verification needs no maintenance write access or `cse` membership.
 
 ## If the Python 3.14 review cannot solve
 
-The default review requests every installed package name. If you lack the
-original YAML or a saved inventory, load the affected base and run:
+Load the affected Miniforge. If you need to move the shared base to Python
+3.14 and have no old package list, use this one command:
 
 ```bash
-python3 patch_miniforge_trust.py --promote --python 3.14 --from-history
+python3 patch_miniforge_trust.py --promote --python 3.14 --from-installed --apply
 ```
 
-This keeps requests recorded in Conda history, installed top-level packages,
-`mpi4py` if present, and the core Python, Conda, curl and security packages.
-Conda chooses compatible library versions and builds. Inspect the required names
-and the **Packages removed from the shared base if applied** line in
-`stage/review.md`. History can miss a package used directly by your team.
-Use `--add-package PACKAGE` to require it, then review again. Apply uses the
-usual `--promote --apply` command.
+It uses the installed package records and any available Conda history. Old
+logs, a YAML file and history entries are optional. Conda still needs the
+`conda-meta/history` marker file in the base, even when it is empty. If the
+file itself is missing, restore it from a backup of that installation.
+
+The script solves, checks and applies a compatible set in one run. It keeps
+top-level packages, recorded requests, installed `mpi4py` and the core security
+packages. Conda may remove dependencies the selected packages no longer need.
+If a package is essential to your team, include it with `--add-package PACKAGE`.
+Omit `--apply` if you want to see the plan first.
 
 If the previous review failed, print the full saved solver output without
 rerunning the solve:
@@ -299,7 +302,7 @@ Use the printed review folder. Look for the package that requires a different
 Python series, ABI or library range and the parent package that requires it.
 A mention of Boost, LLVM or libxml in the output can be part of a dependency
 chain. If the actual blocker is a top-level request the team can drop, rerun
-the history review with `--stage-skip PACKAGE`. Conda can still include that
+the installed-package command with `--stage-skip PACKAGE`. Conda can still include that
 package when a retained application needs it. Use `--package-set FILE` instead
 when you have the original Conda request list or a suitable pre-update
 `source-packages.json` or `000-before-packages.json`. To find old snapshots,

@@ -208,6 +208,31 @@ class AutomaticPromotionTests(unittest.TestCase):
   self.assertNotIn(self.incompatible_package,self.installed)
   self.assertIn('mpi4py',self.installed)
 
+ def test_from_installed_can_solve_and_apply_with_empty_history_in_one_command(self):
+  self.target_series='3.14'
+  self.installed['python'].update(version='3.15.2',build='cp315')
+  self.save(self.base,self.installed)
+  (self.base/'conda-meta/history').write_text('')
+  self.assertFalse(self.pointer().exists())
+  result,output=self.command('--promote','--python','3.14','--from-installed','--apply')
+  self.assertEqual(result,0,output)
+  self.assertEqual(self.installed['python']['version'],'3.14.10')
+  self.assertEqual(json.loads(self.pointer().read_text())['status'],'applied')
+  self.assertEqual(len([v for v,env in self.calls if v[:1]==['install'] and '--dry-run' in v]),1)
+  self.assertEqual(len([v for v,env in self.calls if v[:1]==['install'] and '--yes' in v]),1)
+
+ def test_one_command_solve_failure_cannot_apply_an_older_ready_review(self):
+  result,output=self.command('--promote')
+  self.assertEqual(result,0,output)
+  old=self.review_root()
+  self.target_series='3.14'
+  self.fail_preview=True
+  result,output=self.command('--promote','--python','3.14','--from-installed','--apply')
+  self.assertEqual(result,2,output)
+  self.assertNotEqual(self.review_root(),old)
+  self.assertEqual(json.loads(self.pointer().read_text())['status'],'failed')
+  self.assertFalse(any(v[:1]==['install'] and '--yes' in v for v,env in self.calls))
+
  def test_python_315_requires_explicit_review_and_is_saved_for_apply(self):
   self.target_series='3.15'
   result,output=self.command('--promote')
