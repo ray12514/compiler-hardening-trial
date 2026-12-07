@@ -8,6 +8,22 @@ the standalone script also prints the sequence with `--base-guide`.
 User-facing package change lists are collected in the
 [Miniforge update index](docs/miniforge-updates/README.md).
 
+## Download the Miniforge handoff
+
+On the target system, open the directory where you want to put the handoff.
+Copy and run this block to download the current script and teammate README from `main`.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ray12514/compiler-hardening-trial/main/scripts/patch_miniforge_trust.py -o patch_miniforge_trust.py &&
+curl -fsSL https://raw.githubusercontent.com/ray12514/compiler-hardening-trial/main/docs/miniforge-base-handoff.md -o README.md &&
+python3 patch_miniforge_trust.py --version
+```
+
+Give your teammate `patch_miniforge_trust.py` and the downloaded `README.md`.
+They start with that README. The download works from any directory with curl and internet access.
+
+## Standalone hardening trial
+
 Standalone procedures for measuring the correctness and runtime effects of
 compiler hardening on FFTW, HDF5 and LAPACK, including parallel FFTW/HDF5 with
 Open MPI and UCX.
